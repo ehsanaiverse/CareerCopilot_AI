@@ -153,6 +153,7 @@ _cover_letters: dict[uuid.UUID, dict] = {}
 _ats_reports: dict[uuid.UUID, dict] = {}
 _career_plans: dict[uuid.UUID, dict] = {}
 _job_matches: dict[uuid.UUID, dict] = {}
+_optimized_resumes: dict[uuid.UUID, dict] = {}
 _reviews: dict[uuid.UUID, dict] = {}
 
 

@@ -1030,6 +1030,220 @@ function showCLHistory(index) {
     document.getElementById('cl-result-meta').textContent = `${item.company} — ${item.role} — ${item.tone}`;
 }
 
+// ── Tailor Resume ──────────────────────────────────────────────────────────
+let tailoredResume = null;
+
+function initTailorResume() {
+    document.querySelectorAll('.job-card').forEach(card => {
+        const tailorBtn = card.querySelector('.btn-tailor');
+        if (tailorBtn) {
+            tailorBtn.addEventListener('click', () => {
+                const index = Array.from(card.parentElement.children).indexOf(card);
+                tailorResume(index);
+            });
+        }
+    });
+}
+
+function tailorResume(index) {
+    const job = jobsData[index];
+    if (!job) return;
+    if (!resumeData?.resume_id) return showToast('Upload a resume first to build your AI resume', 'info');
+
+    showLoading('Building your AI resume for this job...');
+    try {
+        const jobId = job.id || job.match?.job_id || job.job_id;
+        apiFetch(`${API_BASE}/resume-optimizer/tailor`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                resume_id: resumeData.resume_id,
+                job_id: jobId || null,
+                job_title: job.title || '',
+                company_name: job.company || '',
+                job_description: job.description || '',
+            }),
+        }).then(async res => {
+            const data = await res.json();
+            hideLoading();
+            if (!res.ok) return showToast(data.detail || data.error || 'Could not build your resume', 'error');
+            tailoredResume = data;
+            renderTailorModal(data);
+            showToast('AI resume built for this job', 'success');
+        });
+    } catch (err) {
+        hideLoading();
+        showToast(err.message || 'Could not build your AI resume', 'error');
+    }
+}
+
+function renderTailorModal(data) {
+    const modal = document.getElementById('tailor-modal');
+    const body = document.getElementById('tailor-modal-body');
+    const o = data.optimized || {};
+    const contact = o.contact || {};
+    const contactBits = [contact.email, contact.phone, contact.linkedin, contact.github].filter(Boolean);
+    const changes = o.changes || [];
+    const matched = o.matched_keywords || [];
+    const stripped = data.stripped || [];
+    const experience = o.experience || [];
+    const projects = o.projects || [];
+    const education = o.education || [];
+    const certs = o.certifications || [];
+
+    let html = `
+        <div class="ats-job-info">
+            <div class="ats-job-title">${o.target_role || 'AI Resume Builder'}</div>
+            <div class="ats-job-company">${o.target_company || ''}</div>
+        </div>`;
+
+    if (changes.length) {
+        html += `<div class="ats-section"><h4><i class="fas fa-wand-magic-sparkles" style="color:var(--accent-primary)"></i> What changed</h4>
+            <ul class="ats-recs">${changes.map(c => `<li>${esc(c)}</li>`).join('')}</ul></div>`;
+    }
+
+    if (matched.length) {
+        html += `<div class="ats-section"><h4>Matched keywords (${matched.length})</h4>
+            <div class="ats-chips">${matched.slice(0, 24).map(k => `<span class="ats-chip">${esc(k)}</span>`).join('')}</div></div>`;
+    }
+
+    if (stripped.length) {
+        html += `<div class="ats-section"><h4><i class="fas fa-shield-halved" style="color:var(--accent-primary)"></i> Guardrails applied</h4>
+            <ul class="ats-recs tailor-guard">${stripped.map(s => `<li>${esc(s)}</li>`).join('')}</ul></div>`;
+    }
+
+    html += `<div class="tailor-preview">`;
+    if (contact.name) html += `<div class="tailor-preview-name">${esc(contact.name)}</div>`;
+    if (contactBits.length) html += `<div class="tailor-preview-contact">${contactBits.map(esc).join(' &nbsp;•&nbsp; ')}</div>`;
+
+    if (o.summary) {
+        html += `<div class="tailor-preview-block"><h5>Professional Summary</h5><p>${esc(o.summary)}</p></div>`;
+    }
+    if ((o.skills || []).length) {
+        html += `<div class="tailor-preview-block"><h5>Skills</h5><p>${o.skills.map(esc).join(' &nbsp;•&nbsp; ')}</p></div>`;
+    }
+    if (experience.length) {
+        html += `<div class="tailor-preview-block"><h5>Professional Experience</h5>` + experience.map(e => `
+            <div class="tailor-preview-exp">
+                <div class="tailor-preview-exp-head">
+                    <strong>${esc(e.title)}</strong>
+                    <span>${esc(e.company)}</span>
+                    <em>${esc(_expRange(e))}</em>
+                </div>
+                ${(e.location ? `<div class="tailor-preview-exp-loc">${esc(e.location)}</div>` : '')}
+                <ul>${(e.bullets || []).map(b => `<li>${esc(b)}</li>`).join('')}</ul>
+            </div>`).join('') + `</div>`;
+    }
+    if (projects.length) {
+        html += `<div class="tailor-preview-block"><h5>Projects</h5>` + projects.map(p => `
+            <div class="tailor-preview-exp">
+                <div class="tailor-preview-exp-head">
+                    <strong>${esc(p.name)}</strong>
+                    ${(p.technologies || []).length ? `<em>${esc((p.technologies || []).join(', '))}</em>` : ''}
+                </div>
+                ${p.description ? `<p>${esc(p.description)}</p>` : ''}
+                ${(p.bullets || []).length ? `<ul>${p.bullets.map(b => `<li>${esc(b)}</li>`).join('')}</ul>` : ''}
+            </div>`).join('') + `</div>`;
+    }
+    if (education.length) {
+        html += `<div class="tailor-preview-block"><h5>Education</h5>` + education.map(e => `
+            <div class="tailor-preview-exp">
+                <div class="tailor-preview-exp-head">
+                    <strong>${esc([e.degree, e.field].filter(Boolean).join(' — ') || e.institution)}</strong>
+                    <span>${esc(e.institution)}</span>
+                    <em>${esc(_expRange(e))}</em>
+                </div>
+                ${e.gpa ? `<div class="tailor-preview-exp-loc">GPA: ${esc(e.gpa)}</div>` : ''}
+            </div>`).join('') + `</div>`;
+    }
+    if (certs.length) {
+        html += `<div class="tailor-preview-block"><h5>Certifications</h5><ul>${
+            certs.map(c => `<li>${esc(c.name)}${[c.issuer, c.date_obtained].filter(Boolean).length ? ` — ${esc([c.issuer, c.date_obtained].filter(Boolean).join(', '))}` : ''}</li>`).join('')
+        }</ul></div>`;
+    }
+
+    html += `</div>`;
+
+    body.innerHTML = html;
+    modal.classList.add('show');
+    const dl = document.getElementById('tailor-download-btn');
+    if (dl) dl.style.display = 'inline-flex';
+}
+
+function closeTailorModal() {
+    document.getElementById('tailor-modal').classList.remove('show');
+}
+
+async function downloadTailoredResume() {
+    if (!tailoredResume?.optimized_id) return showToast('Build your AI resume first', 'info');
+    showToast('Preparing DOCX...', 'info');
+    try {
+        const headers = {};
+        const apiKey = localStorage.getItem('aiApiKey');
+        if (apiKey) headers['X-API-Key'] = apiKey;
+        const model = localStorage.getItem('aiModel');
+        if (model) headers['X-Model'] = model;
+
+        const res = await fetch(`${API_BASE}/resume-optimizer/${tailoredResume.optimized_id}/download`, { headers });
+        if (!res.ok) {
+            let msg = 'Download failed';
+            try { msg = (await res.json()).detail || msg; } catch (_) { }
+            throw new Error(msg);
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = tailoredResume.filename || 'tailored-resume.docx';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showToast('DOCX downloaded', 'success');
+    } catch (err) {
+        showToast(err.message || 'Download failed', 'error');
+    }
+}
+
+// ── History ─────────────────────────────────────────────────────────────────
+// clHistory declared above
+
+function initHistory() {
+    // History section works without API key (like RoleMatcherAi)
+    const overlay = document.getElementById('api-key-overlay');
+    if (overlay) overlay.classList.add('hidden');
+}
+
+function loadHistory() {
+    // Load history from the backend
+    apiFetch(`${API_BASE}/history`).then(r => r.json()).then(data => {
+        const list = document.getElementById('history-list');
+        const items = data.items || [];
+        if (!items.length) {
+            list.innerHTML = '<div class="empty-state"><i class="fas fa-history"></i><p>No history yet</p></div>';
+            return;
+        }
+        list.innerHTML = items.map(item => `
+            <div class="cl-history-card glass-card" onclick="showCLHistory(${i})">
+                <div class="cl-history-icon"><i class="fas fa-${item.icon}"></i></div>
+                <div class="cl-history-body">
+                    <div class="cl-history-name">${item.title}</div>
+                    <div class="cl-history-detail">${item.type} • ${item.created_at}</div>
+                </div>
+                <i class="fas fa-chevron-right cl-history-arrow"></i>
+            </div>
+        `).join('');
+    }).catch(err => showToast('Failed to load history', 'error'));
+}
+
+function showCLHistory(index) {
+    const item = clHistory[index];
+    if (!item) return;
+    document.getElementById('cl-result').classList.remove('hidden');
+    document.getElementById('cl-result-content').textContent = item.content;
+    document.getElementById('cl-result-meta').textContent = `${item.company} — ${item.role} — ${item.tone}`;
+}
+
 // ── Reviews ────────────────────────────────────────────────────────────────
 function initReviews() {
     const submitBtn = document.getElementById('review-submit-btn');

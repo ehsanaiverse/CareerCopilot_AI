@@ -25,7 +25,7 @@
 
 <br/>
 
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-54.206.89.234-6366F1?style=for-the-badge)](http://54.206.89.234:8000/)
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-193.122.82.94-6366F1?style=for-the-badge)](http://193.122.82.94:8000/)
 
 </div>
 
@@ -78,7 +78,7 @@ Users bring their own API key (Gemini, OpenAI, Groq, DeepSeek, or Qwen) via the 
 - **Aesthetics**: Glassmorphism, micro-animations, backdrop filters, particle effects
 
 ### DevOps & Infrastructure
-- **Hosting**: [AWS EC2](https://aws.amazon.com/ec2/) — Docker container on Ubuntu 24.04
+- **Hosting**: Ubuntu 22.04 VPS — Docker container
 - **Containerization**: [Docker](https://www.docker.com/) — multi-stage build, non-root user
 - **Dependency Management**: pip + uv
 
@@ -278,14 +278,14 @@ All endpoints are prefixed with `/api`. The optional per-user API key and model 
 
 | Layer | Platform | Purpose |
 |---|---|---|
-| **Full Stack** | [AWS EC2](https://aws.amazon.com/ec2/) | Docker container running FastAPI + static frontend |
+| **Full Stack** | Ubuntu 22.04 VPS | Docker container running FastAPI + static frontend |
 
-**Live Application: [http://54.206.89.234:8000/](http://54.206.89.234:8000/)**
+**Live Application: [http://193.122.82.94:8000/](http://193.122.82.94:8000/)**
 
-### Deploy on AWS EC2
+### Deploy on Ubuntu VPS
 
 ```bash
-# 1. Install Docker on Ubuntu 24.04
+# 1. Install Docker on Ubuntu 22.04 / 24.04
 sudo apt update && sudo apt install -y git docker.io
 sudo systemctl start docker && sudo systemctl enable docker
 sudo usermod -aG docker ubuntu
@@ -302,7 +302,7 @@ docker run -d -p 8000:8000 --name career-copilot \
   career-copilot
 ```
 
-> **Note:** Open port 8000 in your EC2 Security Group. Users must configure their own API key and model in Settings before using the app.
+> **Note:** Open port 8000 in your VPS firewall (and the provider's security list / security group). Users must configure their own API key and model in Settings before using the app.
 
 ---
 
@@ -317,7 +317,7 @@ docker run -d -p 8000:8000 --name career-copilot \
 - [x] Cover letter generation with tone selection
 - [x] Conversational AI chat assistant
 - [x] User-configurable model and API key (bring your own key)
-- [x] Docker deployment on AWS EC2
+- [x] Docker deployment on Ubuntu VPS
 - [x] Multi-language resume support
 
 ---
@@ -340,6 +340,6 @@ Built by **Mouzan Raza**
 
 *If CareerCopilot helped you land a role, consider giving this repo a star — it means the world!*
 
-[![Live Demo](https://img.shields.io/badge/Try%20It%20Now-54.206.89.234-6366F1?style=for-the-badge)](http://54.206.89.234:8000/)
+[![Live Demo](https://img.shields.io/badge/Try%20It%20Now-193.122.82.94-6366F1?style=for-the-badge)](http://193.122.82.94:8000/)
 
 </div>

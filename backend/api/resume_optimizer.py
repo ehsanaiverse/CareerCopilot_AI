@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
+from backend.core.errors import llm_error_detail
+from backend.core.ids import parse_uuid
 from backend.core.schemas import UserProfile
 from backend.core.store import (
     _job_matches,
@@ -50,10 +54,7 @@ def _resolve_job(user: UserProfile, job_id: str | None) -> dict | None:
 def _resolve_resume(user: UserProfile, resume_id: str | None):
     resume = None
     if resume_id:
-        try:
-            resume = get_resume(uuid.UUID(resume_id))
-        except (ValueError, TypeError):
-            pass
+        resume = get_resume(parse_uuid(resume_id, "resume_id"))
         if resume and resume.user_id != user.id:
             resume = None
 
@@ -134,20 +135,23 @@ async def tailor_resume(
             }
         )
     except Exception as exc:
-        logger.error("Resume optimisation failed: %s", exc)
-        raise HTTPException(status_code=500, detail=f"Resume optimisation failed: {exc}") from exc
+        logger.error("Resume optimisation failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail=llm_error_detail(exc)) from exc
 
     optimized = result.get("optimized") or {}
     if not optimized:
+        # The graph stores a key-free reason (e.g. "LLM unavailable: model not found ...").
+        reason = result.get("error") if result.get("error_kind") == "llm" else None
         raise HTTPException(
-            status_code=500,
-            detail=result.get("error") or "Resume optimisation failed. Please try again.",
+            status_code=502,
+            detail=reason or "The AI service is unavailable. Please try again.",
         )
 
     optimized_id = str(uuid.uuid4())
     store_generic(_optimized_resumes, uuid.UUID(optimized_id), {
         "user_id": user.id,
         "resume_id": str(resume.id),
+        "created_at": datetime.now(timezone.utc).isoformat(),
         "optimized": optimized,
         "stripped": result.get("stripped", []),
         "job_title": optimized.get("target_role", job_title),
@@ -184,7 +188,7 @@ async def download_optimized_resume(
             detail="Could not build the DOCX file. Please try again.",
         )
 
-    filename = entry.get("filename") or "tailored-resume.docx"
+    filename = re.sub(r'[^A-Za-z0-9._ -]+', "", str(entry.get("filename") or "")).strip() or "tailored-resume.docx"
     return Response(
         content=payload,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",

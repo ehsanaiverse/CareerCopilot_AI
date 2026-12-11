@@ -157,8 +157,10 @@ _SKILL_ALIASES_MAP = _SKILL_ALIASES
 
 def _clean_text(text: str) -> str:
     """Remove excessive whitespace, normalize unicode, fix encoding."""
-    text = unicodedata.normalize("NFKD", text)
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+    # NFKC keeps accented letters composed (NFKD would split "\u00e9" into e + accent).
+    text = unicodedata.normalize("NFKC", text)
+    # Drop zero-width / invisible characters and soft hyphens.
+    text = re.sub(r"[\u200b-\u200f\u2060\ufeff\u00ad]", "", text)
     text = text.encode("utf-8", errors="replace").decode("utf-8")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
@@ -210,6 +212,42 @@ def _extract_docx(file_path: str | Path) -> str:
     except Exception as e:
         logger.error("DOCX extraction failed: %s", e)
         return ""
+
+
+def extract_text_from_bytes(raw: bytes, filename: str) -> str:
+    """Extract text from uploaded bytes, dispatching on file extension.
+
+    Raises ValueError when the file cannot be read or contains no text.
+    """
+    ext = Path(filename or "").suffix.lower()
+    try:
+        if ext == ".pdf":
+            import fitz  # type: ignore[import-untyped]
+
+            doc = fitz.open(stream=raw, filetype="pdf")
+            try:
+                text = "\n".join(page.get_text() for page in doc)
+            finally:
+                doc.close()
+        elif ext in (".docx", ".doc"):
+            import io
+
+            from docx import Document  # type: ignore[import-untyped]
+
+            document = Document(io.BytesIO(raw))
+            lines = [p.text for p in document.paragraphs]
+            for table in document.tables:
+                for row in table.rows:
+                    lines.append(" ".join(c.text for c in row.cells))
+            text = "\n".join(lines)
+        else:
+            text = raw.decode("utf-8", errors="replace")
+    except Exception as exc:
+        logger.warning("Text extraction failed for %s: %s", ext or "file", type(exc).__name__)
+        raise ValueError(f"Could not read the uploaded {ext or 'file'} file; it may be corrupt.") from exc
+    if not text.strip():
+        raise ValueError("No readable text found in the uploaded file.")
+    return text
 
 
 # ── Content Hash ──────────────────────────────────────────────────────────────
@@ -299,26 +337,55 @@ def _extract_contact(text: str) -> ContactInfo:
 
 # ── Skill Extraction ──────────────────────────────────────────────────────────
 
+_SOFT_SKILLS = {
+    "leadership", "mentoring", "communication", "collaboration",
+    "problem solving", "critical thinking", "time management",
+    "project management", "stakeholder management", "technical writing",
+    "presentation", "public speaking", "requirements gathering",
+    "pair programming", "code review",
+}
+
+
+def _skill_key(skill: str) -> str:
+    """Separator-insensitive key so 'problem-solving' maps to 'problem solving'."""
+    return re.sub(r"[\s\-_]", "", skill.lower())
+
+
+def _compile_skills_regex() -> tuple[re.Pattern, dict[str, str]]:
+    keys: dict[str, str] = {}
+    parts: list[str] = []
+    # Longest first so "node.js" wins over "node", "c++" over "c"
+    for skill in sorted(SKILLS_DB, key=lambda x: (-len(x), x)):
+        keys[_skill_key(skill)] = skill
+        words = [re.escape(w) for w in re.split(r"[\s]+", skill) if w]
+        parts.append(r"[\s\-_]?".join(words))
+    # Boundaries are alphanumeric-aware so symbols (c++, c#, .net) work and
+    # "java" does not match inside "javascript" nor "go" inside "mongo".
+    pattern = re.compile(r"(?<![A-Za-z0-9])(?:" + "|".join(parts) + r")(?![A-Za-z0-9])", re.IGNORECASE)
+    return pattern, keys
+
+
+_SKILLS_RE, _SKILL_KEYS = _compile_skills_regex()
+
+
+def find_skills_in_text(text: str) -> list[str]:
+    """Return SKILLS_DB skills present in ``text`` (whole-word matches), in first-seen order."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _SKILLS_RE.finditer(text or ""):
+        skill = _SKILL_KEYS.get(_skill_key(m.group(0)))
+        if skill and skill not in seen:
+            seen.add(skill)
+            found.append(skill)
+    return found
+
+
 def _extract_skills(text: str) -> list[Skill]:
     """Extract skills from resume text against the skills database."""
-    text_lower = text.lower()
-    found: list[Skill] = []
-    seen: set[str] = set()
-
-    for skill in SKILLS_DB:
-        pattern = re.compile(r"\b" + re.escape(skill).replace(r"\ ", r"[\s\-_]?") + r"\b", re.IGNORECASE)
-        if pattern.search(text_lower) and skill not in seen:
-            seen.add(skill)
-            cat = SkillCategory.technical
-            if skill in {"leadership", "mentoring", "communication", "collaboration",
-                         "problem solving", "critical thinking", "time management",
-                         "project management", "stakeholder management", "technical writing",
-                         "presentation", "public speaking", "requirements gathering",
-                         "pair programming", "code review"}:
-                cat = SkillCategory.soft
-            found.append(Skill(name=skill, category=cat))
-
-    return found
+    return [
+        Skill(name=skill, category=SkillCategory.soft if skill in _SOFT_SKILLS else SkillCategory.technical)
+        for skill in find_skills_in_text(text)
+    ]
 
 
 # ── Experience Parsing ────────────────────────────────────────────────────────

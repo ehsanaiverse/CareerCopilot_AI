@@ -17,13 +17,19 @@ from langgraph.graph import END, START, StateGraph
 
 from backend.core.schemas import Job, JobMatch, ResumeProfile
 from backend.core.state import JobState
+import re
+
 from backend.services.embeddings import (
     batch_embed,
-    compute_similarity,
-    get_embedding_service,
+    minmax_scale,
+    tfidf_similarities,
 )
 from backend.services.job_deduplicator import deduplicate
+from backend.services.resume_parser import find_skills_in_text
 from backend.services.job_normalizer import (
+    GENERIC_QUERY_WORDS,
+    REMOTE_HINT_WORDS,
+    role_tokens,
     extract_skills_from_description,
     normalize_generic_job,
     normalize_linkedin_job,
@@ -53,17 +59,25 @@ async def extract_keywords_node(state: JobState) -> dict:
         if isinstance(s, dict) and s.get("name")
     ]
 
-    keywords = extract_skills_from_description(target)
+    raw_words = re.findall(r"[a-z0-9][a-z0-9+#.\-]*", (target or "").lower())
+    # Generic words describe work mode, not the role: strip them from the role text
+    clean_target = " ".join(w for w in (target or "").split() if w.lower() not in GENERIC_QUERY_WORDS).strip()
+
+    keywords = extract_skills_from_description(clean_target)
     keywords = list(dict.fromkeys(keywords))
 
-    # Merge in resume skills (deduplicated, preserving order)
-    for skill in resume_skills:
-        if skill.lower() not in [k.lower() for k in keywords]:
-            keywords.append(skill)
+    if clean_target and clean_target.lower() not in [k.lower() for k in keywords]:
+        keywords.insert(0, clean_target)
 
-    # Ensure the target role itself is included
-    if target and target.lower() not in [k.lower() for k in keywords]:
-        keywords.insert(0, target)
+    if not keywords:
+        # Only generic words (e.g. "Remote"): fall back to resume-derived keywords
+        keywords = list(dict.fromkeys(resume_skills[:8]))
+        if not keywords:
+            keywords = ["software engineer"]
+    else:
+        for skill in resume_skills:
+            if skill.lower() not in [k.lower() for k in keywords]:
+                keywords.append(skill)
 
     # Cap keyword count to keep queries focused
     keywords = keywords[:20]
@@ -76,7 +90,7 @@ async def collect_from_sources_node(state: JobState) -> dict:
     keywords = state.get("query_keywords", [])
     location = state.get("user_location", "")
     parts = list(keywords)
-    if location:
+    if location and not _is_all_locations(location):
         parts.append(location)
     query = " ".join(parts)
     if not query:
@@ -182,17 +196,47 @@ async def filter_candidates_node(state: JobState) -> dict:
     user_location = state.get("user_location", "").lower().strip()
     show_all_locations = _is_all_locations(user_location) or not user_location
 
-    filtered = []
+    # Relevance terms come from the searched role (not the resume skills);
+    # fall back to all keywords when the role is only generic words.
+    target = state.get("target_role", "") or ""
+    role_terms = list(dict.fromkeys(role_tokens(target) + [k.lower() for k in extract_skills_from_description(target)]))
+    terms = role_terms or keywords
+    wants_remote = any(w in REMOTE_HINT_WORDS for w in re.findall(r"[a-z0-9\-]+", target.lower()))
+
+    def _words(text: str) -> set[str]:
+        return set(re.findall(r"[a-z0-9+#.\-]+", text))
+
+    def _matches(text_words: set[str], text_raw: str, term: str) -> bool:
+        if " " in term:
+            return term in text_raw
+        return term in text_words or term.rstrip("s") in text_words or term + "s" in text_words
+
+    strict: list[dict] = []
+    loose: list[dict] = []
     for job_data in candidates:
         title = (job_data.get("title", "") or "").lower()
         skills = [s.lower() for s in job_data.get("skills", [])]
         desc = (job_data.get("description", "") or "").lower()[:500]
 
-        # Basic relevance check: at least one keyword must match
-        combined_text = f"{title} {' '.join(skills)} {desc}"
-        if not any(kw in combined_text for kw in keywords):
+        ts_raw = f"{title} {' '.join(skills)}"
+        ts_words = _words(ts_raw)
+        if any(_matches(ts_words, ts_raw, t) for t in terms):
+            strict.append(job_data)
+            loose.append(job_data)
             continue
+        full_raw = f"{ts_raw} {desc}"
+        if any(t in full_raw for t in terms):
+            loose.append(job_data)
 
+    # Prefer title/skills matches when there are enough; else allow description matches
+    pool = strict if len(strict) >= 3 else loose
+    if wants_remote:
+        remote_pool = [j for j in pool if j.get("remote")]
+        if remote_pool:
+            pool = remote_pool
+
+    filtered = []
+    for job_data in pool:
         # Location filter
         if not show_all_locations:
             job_location = (job_data.get("location", "") or "").lower()
@@ -237,36 +281,47 @@ async def score_matches_node(state: JobState) -> dict:
 
     resume_skills = set(s.lower() for s in resume_skill_names)
     user_location = state.get("user_location", "").lower().strip()
+    target = state.get("target_role", "") or ""
+    target_words = list(dict.fromkeys(role_tokens(target)))
+
+    def _job_text(j: dict) -> str:
+        return f"{j.get('title', '')} {' '.join(j.get('skills', []))} {(j.get('description', '') or '')[:1000]}"
+
+    # Semantic: ONE tf-idf over query + all candidates, then min-max across candidates
+    query_text = " ".join([target] + sorted(resume_skills)[:25] + [str(profile.get("summary", "") or "")[:300]]).strip()
+    semantic_raw: list[float] = [0.0] * len(candidates)
+    if query_text:
+        try:
+            semantic_raw = tfidf_similarities(query_text, [_job_text(j) for j in candidates])
+        except Exception as exc:
+            logger.warning("Semantic scoring failed: %s", exc)
+    semantic_scaled = minmax_scale(semantic_raw)
 
     matched: list[dict] = []
-    embedding_service = get_embedding_service()
 
-    for job_data in candidates:
+    for idx, job_data in enumerate(candidates):
         job_skills = set(s.lower() for s in job_data.get("skills", []))
         title = (job_data.get("title", "") or "").lower()
+        if not job_skills:
+            job_skills = set(find_skills_in_text(job_data.get("title", "") or ""))
+            job_skills = {s.lower() for s in job_skills}
 
-        # Skill overlap score
+        # Skill overlap score (unknown when the job has no identifiable skills)
+        overlap: float | None = None
         if job_skills:
-            overlap = len(resume_skills & job_skills) / len(job_skills) if job_skills else 0.0
-            overlap = min(overlap, 1.0)
-        else:
-            overlap = 0.5  # default if no skills listed
+            overlap = min(len(resume_skills & job_skills) / len(job_skills), 1.0)
 
-        # Keyword-in-title score
-        title_score = sum(1 for k in resume_skills if k in title) / max(len(resume_skills), 1)
-        title_score = min(title_score, 1.0)
+        # Title score: target-role words present in the job title
+        title_score: float | None = None
+        if target_words:
+            title_words = set(re.findall(r"[a-z0-9+#.\-]+", title))
+            hits = sum(
+                1 for w in target_words
+                if w in title_words or w.rstrip("s") in title_words or w + "s" in title_words
+            )
+            title_score = hits / len(target_words)
 
-        # Semantic score (embedding similarity)
-        semantic_score = 0.0
-        job_emb = job_data.get("_embedding")
-        if job_emb and resume_skills:
-            # Create a simple query embedding from resume keywords
-            query_text = " ".join(list(resume_skills)[:15])
-            try:
-                query_emb = embedding_service.generate_embedding(query_text)
-                semantic_score = compute_similarity(query_emb, job_emb)
-            except Exception:
-                semantic_score = 0.5
+        semantic_score = semantic_scaled[idx] if idx < len(semantic_scaled) else 0.0
 
         # Location score: compare job location against user preference
         is_remote = job_data.get("remote", False)
@@ -292,7 +347,16 @@ async def score_matches_node(state: JobState) -> dict:
             location_score = 0.7  # unknown location — neutral
 
         # Composite score
-        overall = (overlap * 0.35 + title_score * 0.25 + semantic_score * 0.25 + location_score * 0.15)
+        terms_w = [
+            (overlap, 0.35),
+            (title_score, 0.25),
+            (semantic_score, 0.25),
+            (location_score, 0.15),
+        ]
+        known = [(v, w) for v, w in terms_w if v is not None]
+        total_w = sum(w for _, w in known) or 1.0
+        overall = sum(v * w for v, w in known) / total_w
+        overall = max(0.0, min(1.0, overall))
 
         missing = list(job_skills - resume_skills)
 
@@ -303,7 +367,7 @@ async def score_matches_node(state: JobState) -> dict:
         match = JobMatch(
             job_id=job_data["id"],
             overall_score=round(overall, 3),
-            skill_score=round(overlap, 3),
+            skill_score=round(overlap or 0.0, 3),
             experience_score=0.8,  # default; would need DB data
             seniority_score=0.8,
             location_score=round(location_score, 3),
@@ -361,8 +425,9 @@ async def generate_recommendations_node(state: JobState) -> dict:
         recommendations = [line.strip() for line in str(result).split("\n") if line.strip()]
         return {"recommendations": recommendations}
     except Exception as exc:
-        logger.error("LLM recommendation failed: %s", exc)
-        raise RuntimeError(f"Failed to generate recommendations: {exc}") from exc
+        # Recommendations are optional; never fail the whole job search over them
+        logger.warning("LLM recommendation failed (non-fatal): %s", type(exc).__name__)
+        return {"recommendations": []}
 
 
 async def error_node(state: JobState) -> dict:

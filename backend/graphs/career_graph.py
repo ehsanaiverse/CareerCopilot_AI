@@ -11,19 +11,28 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from typing import Literal
 
 from langgraph.graph import END, START, StateGraph
 
 from backend.core.schemas import CareerPlan, SkillGap
+from backend.core.store import _job_matches, list_generic
 from backend.core.state import CareerState
-from backend.services.llm_service import ModelRouter, TaskCategory
+from backend.services.llm_service import ModelRouter, TaskCategory, sanitize_error
 from backend.services.market_analyzer import analyze_market
 from backend.services.skill_gap_engine import analyze_skill_gaps
 
 logger = logging.getLogger(__name__)
 
 _router = ModelRouter()
+
+_ML_RE = re.compile(r"\b(ml|ai|nlp|llm|machine learning|deep learning|data scien\w*|artificial intelligence)\b", re.I)
+
+
+def _is_ml_role(role: str) -> bool:
+    return bool(_ML_RE.search(role or ""))
+
 
 # ── Single comprehensive prompt for the entire roadmap ──────────────────────
 
@@ -70,13 +79,13 @@ Rules for roadmap_steps:
 - Each step must have 3-6 specific topics (not generic)
 - Each step must have 1-2 concrete resources (course names, book titles, tutorial URLs)
 - Each step must have a hands-on practice project
-- For ML Engineer: start with Python → Math/Calculus → Statistics → ML Libraries → Deep Learning → Specialization → Portfolio
+{role_rules}
 - Be SPECIFIC to the target role, not generic
 
 Rules for portfolio_projects:
 - Include 3 projects, increasing difficulty
 - Each must have a clear description and technologies used
-- Start with a small data analysis project, end with a full end-to-end ML pipeline
+{project_rules}
 
 Rules for application_strategy:
 - 3-4 specific tips per category
@@ -106,7 +115,16 @@ async def generate_full_roadmap_node(state: CareerState) -> dict:
         g.get("skill", "") for g in gaps if isinstance(g, dict) and g.get("skill")
     ) or "Python, core libraries, domain fundamentals"
 
+    if _is_ml_role(target_role):
+        role_rules = "- For ML roles: start with Python → Math/Calculus → Statistics → ML Libraries → Deep Learning → Specialization → Portfolio"
+        project_rules = "- Start with a small data analysis project, end with a full end-to-end ML pipeline"
+    else:
+        role_rules = "- Order steps the way a professional in this role would actually learn: fundamentals, core tools, real-world practice, specialization"
+        project_rules = "- Start with a small, focused project and end with a realistic end-to-end project typical for this role"
+
     prompt = _FULL_ROADMAP_PROMPT.format(
+        role_rules=role_rules,
+        project_rules=project_rules,
         target_role=target_role,
         current_skills=current_skills,
         gap_skills=gap_skills,
@@ -116,13 +134,16 @@ async def generate_full_roadmap_node(state: CareerState) -> dict:
         result = await _router.complete(
             messages=[{"role": "user", "content": prompt}],
             category=TaskCategory.CAREER_STRATEGY,
-            model="fast",  # Use fast model for speed
         )
         raw = str(result)
         roadmap_data = _parse_roadmap_json(raw)
+        if not roadmap_data.get("roadmap_steps"):
+            raise ValueError("roadmap response had no steps")
+        roadmap_data["llm_used"] = True
     except Exception as exc:
-        logger.warning("LLM roadmap failed, using fallback: %s", exc)
+        logger.warning("LLM roadmap failed, using fallback: %s", sanitize_error(exc)[:200])
         roadmap_data = _fallback_roadmap(target_role, resume_skills, gap_skills)
+        roadmap_data["llm_used"] = False
 
     plan = state.get("plan", {})
     return {"plan": {**plan, **roadmap_data}}
@@ -260,41 +281,100 @@ def _fallback_roadmap(target_role: str, skills: list[str], gap_str: str) -> dict
 # ── Analyze nodes (deterministic, no LLM) ──────────────────────────────────
 
 
+def _current_state_text(profile_data: dict) -> str:
+    """Human-readable summary of the parsed resume profile."""
+    parts = []
+    if profile_data.get("summary"):
+        parts.append(str(profile_data["summary"]).strip())
+    skill_names = [
+        s.get("name", "") for s in profile_data.get("skills", [])
+        if isinstance(s, dict) and s.get("name")
+    ]
+    if skill_names:
+        parts.append(f"Top skills: {', '.join(skill_names[:10])}")
+    if profile_data.get("years_experience"):
+        parts.append(f"Years of experience: {profile_data['years_experience']}")
+    exp = profile_data.get("experience") or []
+    if exp and isinstance(exp[0], dict) and exp[0].get("title"):
+        parts.append(f"Most recent role: {exp[0]['title']}")
+    if profile_data.get("education"):
+        parts.append(f"Education entries: {len(profile_data['education'])}")
+    return "\n".join(parts) or "No resume profile provided; current state unknown."
+
+
 async def analyze_current_state_node(state: CareerState) -> dict:
     """Analyze the user's current career position from their resume profile."""
-    profile_data = state.get("resume_profile", {})
+    profile_data = state.get("resume_profile", {}) or {}
+    return {"market_data": {"_current_state_summary": _current_state_text(profile_data)}}
 
-    summary_parts = []
-    if profile_data.get("skills"):
-        skill_names = [s.get("name", "") for s in profile_data["skills"] if isinstance(s, dict)]
-        summary_parts.append(f"Skills: {', '.join(skill_names[:15])}")
 
-    if profile_data.get("experience"):
-        exp = profile_data["experience"]
-        summary_parts.append(f"Experience entries: {len(exp)}")
-        if exp:
-            latest = exp[0] if isinstance(exp[0], dict) else {}
-            summary_parts.append(f"Current/Recent role: {latest.get('title', 'N/A')}")
+def _stored_job_skills(user_id, target_role: str) -> list[str]:
+    """Skills (one entry per job mention) from the user's stored job matches."""
+    try:
+        matches = list_generic(_job_matches, user_id)
+    except Exception:
+        return []
+    role = (target_role or "").strip().lower()
+    preferred = [m for m in matches if str(m.get("target_role", "")).strip().lower() == role]
+    skills: list[str] = []
+    for m in preferred or matches:
+        for job in m.get("jobs", []) or []:
+            if isinstance(job, dict):
+                skills.extend(str(x) for x in (job.get("skills") or []) if x)
+    return skills
 
-    if profile_data.get("years_experience"):
-        summary_parts.append(f"Years: {profile_data['years_experience']}")
 
-    if profile_data.get("education"):
-        summary_parts.append(f"Education: {len(profile_data['education'])} entries")
-
-    return {"market_data": {"_current_state_summary": "\n".join(summary_parts)}}
+async def _llm_role_skills(target_role: str) -> list[str]:
+    """One small LLM call: required skills for the target role as a JSON list."""
+    try:
+        raw = await _router.complete(
+            messages=[{
+                "role": "user",
+                "content": (
+                    f"List the 12 most important technical and professional skills required for a "
+                    f"{target_role}. Return ONLY a JSON array of short skill names, no prose."
+                ),
+            }],
+            category=TaskCategory.EXTRACTION,
+            max_tokens=400,
+        )
+        text = str(raw)
+        start, end = text.find("["), text.rfind("]")
+        data = json.loads(text[start : end + 1]) if start >= 0 and end > start else []
+        return [str(x).strip() for x in data if isinstance(x, (str, int)) and str(x).strip()][:15]
+    except Exception as exc:
+        logger.warning("Role-skill LLM lookup failed: %s", sanitize_error(exc)[:200])
+        return []
 
 
 async def analyze_market_node(state: CareerState) -> dict:
-    """Analyze market data for the target role."""
+    """Determine role skills / market demand for the target role."""
     target_role = state.get("target_role", "")
-    market = analyze_market(jobs=[], target_role=target_role)
-    return {"market_data": {**market.model_dump(), "_target_role": target_role}}
+    prior = state.get("market_data", {}) or {}
+    market = analyze_market(jobs=[], target_role=target_role).model_dump()
+
+    freq: dict[str, int] = {}
+    source = "none"
+    mentions = _stored_job_skills(state.get("user_id"), target_role)
+    if mentions:
+        from collections import Counter
+        from backend.services.market_analyzer import _norm_skill
+
+        freq = dict(Counter(_norm_skill(x) for x in mentions).most_common(30))
+        source = "job_matches"
+    else:
+        llm_skills = await _llm_role_skills(target_role)
+        if llm_skills:
+            freq = {sk.lower(): len(llm_skills) - i for i, sk in enumerate(llm_skills)}
+            source = "llm"
+    market["skill_frequency"] = freq
+
+    return {"market_data": {**prior, **market, "_target_role": target_role, "_skills_source": source}}
 
 
 async def identify_gaps_node(state: CareerState) -> dict:
     """Identify skill gaps between resume and target role."""
-    profile_data = state.get("resume_profile", {})
+    profile_data = state.get("resume_profile", {}) or {}
     market_data = state.get("market_data", {})
 
     resume_skills = [
@@ -302,8 +382,8 @@ async def identify_gaps_node(state: CareerState) -> dict:
         for s in profile_data.get("skills", [])
         if isinstance(s, dict)
     ]
-    role_skills = list(market_data.get("skill_frequency", {}).keys())[:20]
     market_skills = market_data.get("skill_frequency", {})
+    role_skills = list(market_skills.keys())[:20]
 
     gaps = analyze_skill_gaps(resume_skills, role_skills, market_skills)
     return {"skill_gaps": [gap.model_dump() for gap in gaps]}
@@ -319,7 +399,7 @@ async def synthesize_plan_node(state: CareerState) -> dict:
     market = state.get("market_data", {})
 
     career_plan = CareerPlan(
-        current_state=market.get("_current_state_summary", ""),
+        current_state=market.get("_current_state_summary") or _current_state_text(state.get("resume_profile", {}) or {}),
         target_state=f"Master {state.get('target_role', 'target field')}",
         skill_gaps=[SkillGap(**g) for g in gaps if isinstance(g, dict)],
         learning_priorities=[s.get("title", "") for s in plan_data.get("roadmap_steps", [])],
@@ -329,6 +409,13 @@ async def synthesize_plan_node(state: CareerState) -> dict:
     )
 
     plan_dict = career_plan.model_dump()
+    if not gaps:
+        plan_dict["skill_gap_note"] = (
+            "Skill gaps could not be computed: no job matches were stored and the "
+            "role-skill lookup was unavailable."
+        )
+    if "llm_used" in plan_data:
+        plan_dict["llm_used"] = plan_data["llm_used"]
 
     # Attach the full roadmap data for frontend rendering
     if plan_data.get("roadmap_steps"):

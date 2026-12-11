@@ -4,20 +4,110 @@
 
 const API_BASE = '/api';
 
+// ── Safety helpers ──────────────────────────────────────────────────────────
+function esc(value) {
+    if (value === null || value === undefined) return '';
+    return String(value)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function safeUrl(url) {
+    const u = String(url == null ? '' : url).trim();
+    return /^https?:\/\//i.test(u) ? u : '#';
+}
+
+const _SAFE_TAGS = new Set(['P', 'BR', 'UL', 'OL', 'LI', 'STRONG', 'EM', 'B', 'I', 'CODE', 'PRE', 'H1', 'H2', 'H3', 'H4',
+    'A', 'TABLE', 'THEAD', 'TBODY', 'TR', 'TH', 'TD', 'BLOCKQUOTE']);
+
+function sanitizeHtml(html) {
+    const doc = new DOMParser().parseFromString(String(html == null ? '' : html), 'text/html');
+    const walk = (node) => {
+        Array.from(node.childNodes).forEach(child => {
+            if (child.nodeType === 3) return;
+            if (child.nodeType !== 1) { child.remove(); return; }
+            if (!_SAFE_TAGS.has(child.tagName)) {
+                // drop dangerous containers entirely, unwrap others
+                if (['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'MATH', 'TEMPLATE', 'FORM', 'INPUT', 'TEXTAREA', 'BUTTON'].includes(child.tagName.toUpperCase())) {
+                    child.remove();
+                    return;
+                }
+                walk(child);
+                while (child.firstChild) node.insertBefore(child.firstChild, child);
+                child.remove();
+                return;
+            }
+            Array.from(child.attributes).forEach(attr => {
+                if (child.tagName === 'A' && attr.name === 'href') return;
+                child.removeAttribute(attr.name);
+            });
+            if (child.tagName === 'A') {
+                const href = child.getAttribute('href') || '';
+                if (/^https?:\/\//i.test(href.trim())) {
+                    child.setAttribute('target', '_blank');
+                    child.setAttribute('rel', 'noopener noreferrer');
+                } else {
+                    child.removeAttribute('href');
+                }
+            }
+            walk(child);
+        });
+    };
+    walk(doc.body);
+    return doc.body.innerHTML;
+}
+
+function renderMarkdown(text) {
+    if (window.marked) return sanitizeHtml(marked.parse(String(text == null ? '' : text)));
+    return `<p>${esc(text)}</p>`;
+}
+
+function errorMessageFromBody(body, status) {
+    let msg = '';
+    if (body && typeof body === 'object') {
+        const d = body.detail !== undefined ? body.detail : (body.error !== undefined ? body.error : body.message);
+        if (Array.isArray(d)) {
+            msg = d.map(x => (x && typeof x === 'object') ? (x.msg || JSON.stringify(x)) : String(x)).join('; ');
+        } else if (d && typeof d === 'object') {
+            msg = d.msg || d.message || JSON.stringify(d);
+        } else if (d) {
+            msg = String(d);
+        }
+    } else if (typeof body === 'string') {
+        msg = body.trim().slice(0, 300);
+    }
+    if (status === 429) return 'Too many requests — wait a few seconds and retry';
+    return msg || `Request failed (${status})`;
+}
+
 async function apiFetch(url, options = {}) {
     const headers = { ...(options.headers || {}) };
     const apiKey = localStorage.getItem('aiApiKey');
     if (apiKey) headers['X-API-Key'] = apiKey;
     const model = localStorage.getItem('aiModel');
     if (model) headers['X-Model'] = model;
-    const res = await fetch(url, { ...options, headers });
+    let res;
+    try {
+        res = await fetch(url, { ...options, headers });
+    } catch (_) {
+        const e = new Error('Cannot reach the server');
+        e.status = 0;
+        e.toasted = true;
+        showToast(e.message, 'error');
+        throw e;
+    }
     if (!res.ok) {
-        let msg = `Request failed (${res.status})`;
-        try {
-            const body = await res.json();
-            msg = body.detail || body.error || msg;
-        } catch (_) { /* non-JSON error */ }
-        throw new Error(msg);
+        let body = null;
+        const text = await res.text().catch(() => '');
+        try { body = JSON.parse(text); } catch (_) { body = text; }
+        const err = new Error(errorMessageFromBody(body, res.status));
+        err.status = res.status;
+        err.toasted = true;
+        showToast(err.message, 'error');
+        throw err;
     }
     return res;
 }
@@ -29,11 +119,21 @@ let careerPlan = null;
 let clHistory = [];
 
 // ── Utility ─────────────────────────────────────────────────────────────────
+// apiFetch already toasts HTTP/network errors; only toast errors that were not shown yet
+function notifyError(err, fallback) {
+    if (err && err.toasted) return;
+    showToast((err && err.message) || fallback || 'Something went wrong', 'error');
+}
+
 function showToast(message, type = 'info') {
     const container = document.getElementById('toast-container');
+    if (!container) return;
     const toast = document.createElement('div');
     toast.className = `toast ${type}`;
-    toast.innerHTML = `<i class="fas fa-${type === 'success' ? 'check-circle' : type === 'error' ? 'exclamation-circle' : 'info-circle'}"></i> ${message}`;
+    const icon = document.createElement('i');
+    icon.className = `fas fa-${type === 'success' ? 'check-circle' : type === 'error' ? 'exclamation-circle' : 'info-circle'}`;
+    toast.appendChild(icon);
+    toast.appendChild(document.createTextNode(' ' + String(message == null ? '' : message)));
     container.appendChild(toast);
     setTimeout(() => { toast.style.animation = 'toastIn 0.3s ease reverse forwards'; setTimeout(() => toast.remove(), 300); }, 3500);
 }
@@ -71,6 +171,7 @@ function navigateTo(section) {
     if (target) target.classList.add('active');
     const navLink = document.querySelector(`.nav-link[data-section="${section}"]`);
     if (navLink) navLink.classList.add('active');
+    if (section === 'cover-letter') loadCLHistory();
     window.scrollTo({ top: 0, behavior: 'smooth' });
     const navCenter = document.querySelector('.nav-center');
     if (navCenter) navCenter.classList.remove('open');
@@ -116,8 +217,9 @@ function initSettings() {
         if (!model) return showToast('Please enter a model name', 'error');
         localStorage.setItem('aiProvider', provider);
         localStorage.setItem('aiModel', model);
-        if (apiKey) localStorage.setItem('aiApiKey', apiKey);
-        showToast('Model settings saved', 'success');
+        if (apiKey.trim()) localStorage.setItem('aiApiKey', apiKey.trim());
+        else localStorage.removeItem('aiApiKey');
+        showToast(apiKey.trim() ? 'Model settings saved' : 'Model saved; API key cleared', 'success');
         checkApiKeyRequired();
     });
 
@@ -126,7 +228,11 @@ function initSettings() {
     if (savedProvider) document.getElementById('settings-provider').value = savedProvider;
     const savedApiKey = localStorage.getItem('aiApiKey');
     if (savedApiKey) document.getElementById('settings-api-key').value = savedApiKey;
-    const savedModel = localStorage.getItem('aiModel');
+    let savedModel = localStorage.getItem('aiModel');
+    if (savedModel && /^groq\/(llama|mixtral)/.test(savedModel)) {
+        savedModel = 'groq/openai/gpt-oss-20b';
+        localStorage.setItem('aiModel', savedModel);
+    }
     const modelSelect = document.getElementById('settings-model');
     if (savedModel) {
         const isKnown = Array.from(modelSelect.options).some(o => o.value === savedModel);
@@ -144,14 +250,31 @@ function initSettings() {
         const models = {
             gemini: [['gemini/gemini-2.5-flash', 'Gemini 2.5 Flash'], ['gemini/gemini-2.5-flash-lite', 'Gemini 2.5 Flash Lite']],
             openai: [['openai/gpt-4o-mini', 'GPT-4o Mini'], ['openai/gpt-4o', 'GPT-4o']],
-            groq: [['groq/llama-3.3-70b-versatile', 'Llama 3.3 70B']],
+            groq: [['groq/openai/gpt-oss-20b', 'GPT-OSS 20B (fast)'], ['groq/openai/gpt-oss-120b', 'GPT-OSS 120B']],
             deepseek: [['deepseek/deepseek-chat', 'DeepSeek V3']],
             qwen: [['qwen/qwen-turbo', 'Qwen Turbo']],
         };
         const modelSelect = document.getElementById('settings-model');
-        modelSelect.innerHTML = (models[e.target.value] || []).map(([v, l]) => `<option value="${v}">${l}</option>`).join('') + '<option value="__custom__">Custom (type exact model name)</option>';
+        modelSelect.innerHTML = (models[e.target.value] || []).map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('') + '<option value="__custom__">Custom (type exact model name)</option>';
         document.getElementById('settings-custom-model-group').classList.add('hidden');
+        updateKeyHint();
     });
+
+    // API key prefix hint (non-blocking)
+    function updateKeyHint() {
+        const hint = document.getElementById('settings-key-hint');
+        if (!hint) return;
+        const provider = document.getElementById('settings-provider').value;
+        const key = document.getElementById('settings-api-key').value.trim();
+        const rules = {
+            groq: ['gsk_', 'Groq'], gemini: ['AIza', 'Gemini'],
+            openai: ['sk-', 'OpenAI'], deepseek: ['sk-', 'DeepSeek'], qwen: ['sk-', 'Qwen'],
+        };
+        const rule = rules[provider];
+        hint.textContent = (rule && key && !key.startsWith(rule[0])) ? `This key does not look like a ${rule[1]} key` : '';
+    }
+    document.getElementById('settings-api-key').addEventListener('input', updateKeyHint);
+    updateKeyHint();
 
     // Custom model toggle
     document.getElementById('settings-model').addEventListener('change', syncCustomModelInput);
@@ -231,7 +354,7 @@ async function uploadResume(file) {
         updateDashboardProgress();
     } catch (err) {
         hideLoading();
-        showToast('Upload failed: ' + err.message, 'error');
+        if (!err.toasted) showToast('Upload failed: ' + err.message, 'error');
     }
 }
 
@@ -245,12 +368,21 @@ async function analyzeATS() {
         return;
     } catch (err) {
         hideLoading();
-        showToast('Analysis failed', 'error');
+        notifyError(err, 'Analysis failed');
     }
 }
 
-function deleteResume() {
+async function deleteResume() {
+    const rid = resumeData?.resume_id;
+    if (rid) {
+        try {
+            await apiFetch(`${API_BASE}/resumes/${encodeURIComponent(rid)}`, { method: 'DELETE' });
+        } catch (err) {
+            return; // apiFetch already showed the error; keep local state
+        }
+    }
     resumeData = null;
+    updateDashboardProgress();
     document.getElementById('upload-zone').classList.remove('hidden');
     document.getElementById('resume-card').classList.add('hidden');
     document.getElementById('resume-tips').classList.remove('hidden');
@@ -311,7 +443,7 @@ async function searchJobs() {
         }
     } catch (err) {
         hideLoading();
-        showToast(err.message || 'Search failed', 'error');
+        notifyError(err, 'Search failed');
     }
 }
 
@@ -337,7 +469,7 @@ async function searchResumeJobs() {
         }
     } catch (err) {
         hideLoading();
-        showToast(err.message || 'Matching failed', 'error');
+        notifyError(err, 'Matching failed');
     }
 }
 
@@ -360,7 +492,7 @@ function renderJobs() {
         const match = job.match || {};
         const score = match.overall_score;
         // Score can be 0-1 (from pipeline) or 0-100 (from ATS) — normalize to 0-100
-        const scorePct = score != null ? (score > 1 ? Math.round(score) : Math.round(score * 100)) : null;
+        const scorePct = (typeof score === 'number') ? (score > 1 ? Math.round(score) : Math.round(score * 100)) : null;
         const missing = (match.missing_skills || []).slice(0, 4);
         const source = job.source || '';
         const desc = job.description || '';
@@ -371,10 +503,10 @@ function renderJobs() {
                 <div class="job-icon"><i class="fas fa-briefcase"></i></div>
                 <div class="job-body">
                     <div class="job-title-row">
-                        <div class="job-title">${job.title || 'Untitled'}</div>
-                        ${source ? `<span class="job-source">${source}</span>` : ''}
+                        <div class="job-title">${esc(job.title || 'Untitled')}</div>
+                        ${source ? `<span class="job-source">${esc(source)}</span>` : ''}
                     </div>
-                    <div class="job-company"><i class="fas fa-building"></i> ${job.company || 'Unknown'}</div>
+                    <div class="job-company"><i class="fas fa-building"></i> ${esc(job.company || 'Unknown')}</div>
                 </div>
                 ${scorePct != null ? `
                 <div class="job-score-badge ${scorePct >= 60 ? 'high' : scorePct >= 30 ? 'mid' : 'low'}">
@@ -384,10 +516,10 @@ function renderJobs() {
             </div>
             ${showMeta ? `
             <div class="job-meta">
-                ${job.location ? `<span class="job-meta-pill"><i class="fas fa-map-marker-alt"></i> ${job.location}</span>` : ''}
-                ${job.employment_type ? `<span class="job-meta-pill"><i class="fas fa-clock"></i> ${job.employment_type}</span>` : ''}
+                ${job.location ? `<span class="job-meta-pill"><i class="fas fa-map-marker-alt"></i> ${esc(job.location)}</span>` : ''}
+                ${job.employment_type ? `<span class="job-meta-pill"><i class="fas fa-clock"></i> ${esc(job.employment_type)}</span>` : ''}
                 ${job.remote ? '<span class="job-meta-pill"><i class="fas fa-globe"></i> Remote</span>' : ''}
-                ${job.salary_max ? `<span class="job-meta-pill"><i class="fas fa-dollar-sign"></i> ${job.salary_min ? '$' + job.salary_min + ' - ' : ''}$${job.salary_max}</span>` : ''}
+                ${job.salary_max ? `<span class="job-meta-pill"><i class="fas fa-dollar-sign"></i> ${job.salary_min ? '$' + esc(job.salary_min) + ' - ' : ''}$${esc(job.salary_max)}</span>` : ''}
             </div>` : ''}
             ${scorePct != null && scorePct >= 0 ? `
             <div class="job-match-bar">
@@ -397,12 +529,13 @@ function renderJobs() {
             ${missing.length ? `
             <div class="job-missing">
                 <span class="job-missing-label">Missing skills:</span>
-                ${missing.map(s => `<span class="job-missing-chip">${s}</span>`).join('')}
+                ${missing.map(s => `<span class="job-missing-chip">${esc(s)}</span>`).join('')}
             </div>` : ''}
-            ${desc ? `<div class="job-desc">${desc.slice(0, 200)}${desc.length > 200 ? '...' : ''}</div>` : ''}
+            ${desc ? `<div class="job-desc">${esc(String(desc).slice(0, 200))}${desc.length > 200 ? '...' : ''}</div>` : ''}
             <div class="job-actions">
                 ${resumeData?.resume_id ? `<button class="btn btn-primary btn-sm" onclick="analyzeJob(${i})"><i class="fas fa-clipboard-check"></i> ATS</button>` : `<button class="btn btn-ghost btn-sm" onclick="showToast('Upload a resume first to run ATS analysis', 'info')" title="Upload a resume first"><i class="fas fa-clipboard-check"></i> ATS</button>`}
-                <a class="btn btn-primary btn-sm job-apply-link" href="${job.source_url || `https://www.google.com/search?q=${encodeURIComponent((job.title || '') + ' ' + (job.company || '') + ' job apply')}`}" target="_blank" rel="noopener"><i class="fas fa-external-link-alt"></i> Apply Now</a>
+                ${resumeData?.resume_id ? `<button class="btn btn-ghost btn-sm btn-tailor" onclick="tailorResume(${i})"><i class="fas fa-wand-magic-sparkles"></i> Tailor Resume</button>` : ''}
+                <a class="btn btn-primary btn-sm job-apply-link" href="${esc(job.source_url && safeUrl(job.source_url) !== '#' ? job.source_url : `https://www.google.com/search?q=${encodeURIComponent((job.title || '') + ' ' + (job.company || '') + ' job apply')}`)}" target="_blank" rel="noopener noreferrer"><i class="fas fa-external-link-alt"></i> Apply Now</a>
             </div>
         </div>
     `;
@@ -416,14 +549,13 @@ async function analyzeJob(index) {
     try {
         const jobId = job.id || job.match?.job_id || job.job_id;
         if (!jobId) { hideLoading(); return showToast('Job ID not found', 'error'); }
-        const res = await apiFetch(`${API_BASE}/jobs/${jobId}/analyze`, {
+        const res = await apiFetch(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/analyze`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ resume_id: resumeData?.resume_id || null }),
         });
         const data = await res.json();
         hideLoading();
-        if (!res.ok) return showToast(data.error || 'Analysis failed', 'error');
         showToast('ATS analysis complete', 'success');
         const report = data.report || {};
         const existing = jobsData[index];
@@ -436,7 +568,7 @@ async function analyzeJob(index) {
         renderAtsModal(job, report);
     } catch (err) {
         hideLoading();
-        showToast('Analysis failed', 'error');
+        notifyError(err, 'Analysis failed');
     }
 }
 
@@ -456,8 +588,8 @@ function renderAtsModal(job, report) {
 
     let html = `
         <div class="ats-job-info">
-            <div class="ats-job-title">${job.title || 'Untitled'}</div>
-            <div class="ats-job-company">${job.company || 'Unknown'}</div>
+            <div class="ats-job-title">${esc(job.title || 'Untitled')}</div>
+            <div class="ats-job-company">${esc(job.company || 'Unknown')}</div>
         </div>
         <div class="ats-score-grid">`;
     scores.forEach(([label, val]) => {
@@ -465,7 +597,7 @@ function renderAtsModal(job, report) {
         const cls = p >= 60 ? 'high' : p >= 30 ? 'mid' : 'low';
         html += `
         <div class="ats-score-item">
-            <div class="ats-score-label">${label}</div>
+            <div class="ats-score-label">${esc(label)}</div>
             <div class="ats-score-ring ${cls}"><span>${p}%</span></div>
             <div class="ats-score-bar"><div class="ats-score-fill ${cls}" style="width:${p}%"></div></div>
         </div>`;
@@ -473,13 +605,13 @@ function renderAtsModal(job, report) {
     html += `</div>`;
 
     if (report.missing_keywords && report.missing_keywords.length) {
-        html += `<div class="ats-section"><h4>Missing Keywords</h4><div class="ats-chips">${report.missing_keywords.slice(0, 15).map(k => `<span class="ats-chip">${k}</span>`).join('')}</div></div>`;
+        html += `<div class="ats-section"><h4>Missing Keywords</h4><div class="ats-chips">${report.missing_keywords.slice(0, 15).map(k => `<span class="ats-chip">${esc(k)}</span>`).join('')}</div></div>`;
     }
     if (report.missing_skills && report.missing_skills.length) {
-        html += `<div class="ats-section"><h4>Missing Skills</h4><div class="ats-chips">${report.missing_skills.slice(0, 15).map(k => `<span class="ats-chip">${k}</span>`).join('')}</div></div>`;
+        html += `<div class="ats-section"><h4>Missing Skills</h4><div class="ats-chips">${report.missing_skills.slice(0, 15).map(k => `<span class="ats-chip">${esc(k)}</span>`).join('')}</div></div>`;
     }
     if (report.recommendations && report.recommendations.length) {
-        html += `<div class="ats-section"><h4>Recommendations</h4><div class="ats-recs-markdown">${report.recommendations.map(r => window.marked ? marked.parse(r) : `<p>${r}</p>`).join('')}</div></div>`;
+        html += `<div class="ats-section"><h4>Recommendations</h4><div class="ats-recs-markdown">${report.recommendations.map(r => renderMarkdown(r)).join('')}</div></div>`;
     }
 
     body.innerHTML = html;
@@ -520,7 +652,7 @@ async function generateCareerPlan() {
         updateDashboardProgress();
     } catch (err) {
         hideLoading();
-        showToast(err.message || 'Generation failed', 'error');
+        notifyError(err, 'Generation failed');
     }
 }
 
@@ -540,7 +672,7 @@ function renderCareerPlan(data) {
             <div class="cp-header-icon"><i class="fas fa-route"></i></div>
             <div>
                 <h3 class="cp-header-title">Expertise Roadmap</h3>
-                <p class="cp-header-sub">${target ? `Your path to mastering <strong>${target}</strong>` : 'Your personalized learning path'}</p>
+                <p class="cp-header-sub">${target ? `Your path to mastering <strong>${esc(target)}</strong>` : 'Your personalized learning path'}</p>
             </div>
         </div>
     </div>`;
@@ -559,10 +691,10 @@ function renderCareerPlan(data) {
                     const p = gObj.priority || 5;
                     const d = gObj.market_demand || 'low';
                     return `<div class="cp-gap-item">
-                        <div class="cp-gap-priority" style="background:${priorityBg(p)};color:${priorityColor(p)}">P${p}</div>
+                        <div class="cp-gap-priority" style="background:${priorityBg(p)};color:${priorityColor(p)}">P${esc(p)}</div>
                         <div class="cp-gap-body">
-                            <div class="cp-gap-skill">${gObj.skill || 'Skill'}</div>
-                            <div class="cp-gap-demand"><i class="fas ${demandIcon(d)}"></i> ${d} demand</div>
+                            <div class="cp-gap-skill">${esc(gObj.skill || 'Skill')}</div>
+                            <div class="cp-gap-demand"><i class="fas ${demandIcon(d)}"></i> ${esc(d)} demand</div>
                         </div>
                     </div>`;
                 }).join('')}
@@ -585,29 +717,29 @@ function renderCareerPlan(data) {
 
                     return `<div class="cp-step-card">
                         <div class="cp-step-header">
-                            <div class="cp-step-num">${stepNum}</div>
-                            <div class="cp-step-title">${title}</div>
-                            ${duration ? `<div class="cp-step-duration"><i class="fas fa-clock"></i> ${duration}</div>` : ''}
+                            <div class="cp-step-num">${esc(stepNum)}</div>
+                            <div class="cp-step-title">${esc(title)}</div>
+                            ${duration ? `<div class="cp-step-duration"><i class="fas fa-clock"></i> ${esc(duration)}</div>` : ''}
                         </div>
                         <div class="cp-step-body">
                             ${topics.length ? `
                             <div class="cp-step-topics">
                                 <div class="cp-step-label"><i class="fas fa-list-check"></i> What to learn</div>
                                 <ul>
-                                    ${topics.map(t => `<li>${t}</li>`).join('')}
+                                    ${topics.map(t => `<li>${esc(t)}</li>`).join('')}
                                 </ul>
                             </div>` : ''}
                             ${resources.length ? `
                             <div class="cp-step-resources">
                                 <div class="cp-step-label"><i class="fas fa-book"></i> Resources</div>
                                 <div class="cp-step-chips">
-                                    ${resources.map(r => `<span class="cp-step-chip">${r}</span>`).join('')}
+                                    ${resources.map(r => `<span class="cp-step-chip">${esc(r)}</span>`).join('')}
                                 </div>
                             </div>` : ''}
                             ${practice ? `
                             <div class="cp-step-practice">
                                 <div class="cp-step-label"><i class="fas fa-code"></i> Practice</div>
-                                <div class="cp-step-practice-text">${practice}</div>
+                                <div class="cp-step-practice-text">${esc(practice)}</div>
                             </div>` : ''}
                         </div>
                     </div>`;
@@ -627,15 +759,15 @@ function renderCareerPlan(data) {
                     const techs = p.technologies || [];
                     return `<div class="cp-project-card">
                         <div class="cp-project-header">
-                            <div class="cp-project-name">${p.name || 'Project'}</div>
-                            <div class="cp-project-diff" style="color:${diffColor(p.difficulty)}">${(p.difficulty || '').charAt(0).toUpperCase() + (p.difficulty || '').slice(1)}</div>
+                            <div class="cp-project-name">${esc(p.name || 'Project')}</div>
+                            <div class="cp-project-diff" style="color:${diffColor(p.difficulty)}">${esc(String(p.difficulty || '').charAt(0).toUpperCase() + String(p.difficulty || '').slice(1))}</div>
                         </div>
-                        <div class="cp-project-desc">${p.description || ''}</div>
+                        <div class="cp-project-desc">${esc(p.description || '')}</div>
                         <div class="cp-project-meta">
-                            ${p.estimated_time ? `<span class="cp-project-meta-pill"><i class="fas fa-clock"></i> ${p.estimated_time}</span>` : ''}
-                            ${techs.map(t => `<span class="cp-project-tech-chip">${t}</span>`).join('')}
+                            ${p.estimated_time ? `<span class="cp-project-meta-pill"><i class="fas fa-clock"></i> ${esc(p.estimated_time)}</span>` : ''}
+                            ${techs.map(t => `<span class="cp-project-tech-chip">${esc(t)}</span>`).join('')}
                         </div>
-                        ${skills.length ? `<div class="cp-project-skills"><div class="cp-step-label"><i class="fas fa-graduation-cap"></i> Skills practiced</div><div class="cp-step-chips">${skills.map(s => `<span class="cp-step-chip">${s}</span>`).join('')}</div></div>` : ''}
+                        ${skills.length ? `<div class="cp-project-skills"><div class="cp-step-label"><i class="fas fa-graduation-cap"></i> Skills practiced</div><div class="cp-step-chips">${skills.map(s => `<span class="cp-step-chip">${esc(s)}</span>`).join('')}</div></div>` : ''}
                     </div>`;
                 }).join('')}
             </div>
@@ -659,7 +791,7 @@ function renderCareerPlan(data) {
                     <div class="cp-strategy-card">
                         <div class="cp-strategy-title"><i class="fas ${s.icon}"></i> ${s.title}</div>
                         <ul class="cp-strategy-list">
-                            ${s.items.map(item => `<li>${item}</li>`).join('')}
+                            ${s.items.map(item => `<li>${esc(item)}</li>`).join('')}
                         </ul>
                     </div>`).join('')}
                 </div>
@@ -670,15 +802,72 @@ function renderCareerPlan(data) {
     return html;
 }
 
-function exportPlan() {
-    if (!careerPlan) return;
-    const text = careerPlan.plan || careerPlan.content || JSON.stringify(careerPlan, null, 2);
-    const blob = new Blob([text], { type: 'text/plain' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'career-plan.txt';
-    a.click();
-    showToast('Plan exported', 'success');
+function planToText(data) {
+    const plan = data.plan;
+    if (typeof plan === 'string') return plan;
+    if (!plan || typeof plan !== 'object') return typeof data.content === 'string' ? data.content : JSON.stringify(data, null, 2);
+    const L = [];
+    const list = (arr) => (arr || []).forEach(x => L.push('- ' + (typeof x === 'object' ? JSON.stringify(x) : x)));
+    L.push('# Career Plan' + (data.target_role ? ': ' + data.target_role : ''), '');
+    const gaps = plan.skill_gaps || data.skill_gaps || [];
+    if (gaps.length) {
+        L.push('## Skill Gaps');
+        gaps.forEach(g => L.push(typeof g === 'string' ? '- ' + g : '- ' + (g.skill || 'Skill') + (g.priority ? ' (P' + g.priority + ')' : '') + (g.market_demand ? ', ' + g.market_demand + ' demand' : '')));
+        L.push('');
+    }
+    const steps = plan.roadmap_steps || [];
+    if (steps.length) {
+        L.push('## Roadmap');
+        steps.forEach((st, i) => {
+            L.push('### ' + (st.step || i + 1) + '. ' + (st.title || 'Step') + (st.duration ? ' (' + st.duration + ')' : ''));
+            if ((st.topics || []).length) { L.push('Topics:'); list(st.topics); }
+            if ((st.resources || []).length) { L.push('Resources:'); list(st.resources); }
+            if (st.practice) L.push('Practice: ' + st.practice);
+            L.push('');
+        });
+    }
+    const projects = plan.portfolio_projects || [];
+    if (projects.length) {
+        L.push('## Portfolio Projects');
+        projects.forEach(p => {
+            L.push('### ' + (p.name || 'Project') + (p.difficulty ? ' (' + p.difficulty + ')' : ''));
+            if (p.description) L.push(p.description);
+            if ((p.technologies || []).length) L.push('Technologies: ' + p.technologies.join(', '));
+            if (p.estimated_time) L.push('Estimated time: ' + p.estimated_time);
+            L.push('');
+        });
+    }
+    const strat = plan.application_strategy || {};
+    const titles = { resume_tips: 'Resume Tips', portfolio_tips: 'Portfolio Tips', networking: 'Networking', job_search: 'Job Search' };
+    Object.keys(titles).forEach(k => {
+        if ((strat[k] || []).length) { L.push('## ' + titles[k]); list(strat[k]); L.push(''); }
+    });
+    return L.join('\n');
+}
+
+async function exportPlan() {
+    if (!careerPlan || !careerPlan.plan_id) {
+        showToast('Generate a plan first', 'info');
+        return;
+    }
+    try {
+        // apiFetch adds X-API-Key / X-Model and toasts non-2xx errors; we read the body as a blob.
+        const res = await apiFetch(`${API_BASE}/career/plan/${encodeURIComponent(careerPlan.plan_id)}/pdf`);
+        const blob = await res.blob();
+        const slug = String(careerPlan.target_role || 'plan').toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'plan';
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `career-plan-${slug}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showToast('PDF downloaded', 'success');
+    } catch (err) {
+        notifyError(err, 'Could not export the PDF');
+    }
 }
 
 // ── Interview ───────────────────────────────────────────────────────────────
@@ -723,14 +912,16 @@ async function startInterview() {
         showToast(`${data.total_questions} questions ready`, 'success');
     } catch (err) {
         hideLoading();
-        showToast(err.message || 'Failed to start interview', 'error');
+        notifyError(err, 'Failed to start interview');
     }
 }
 
 function renderInterviewQuestion(index) {
     const container = document.getElementById('interview-questions');
+    if (!interviewSession) return;
     const q = interviewSession.questions[index];
     if (!q) return;
+    currentQuestionIndex = index;
     const total = interviewSession.total_questions || interviewSession.questions.length;
     const progress = Math.round((index / total) * 100);
     container.innerHTML = `
@@ -740,11 +931,11 @@ function renderInterviewQuestion(index) {
         </div>
         <div class="interview-question glass-card" id="interview-current-q">
             <div class="interview-q-meta">
-                <span class="interview-q-cat">${q.category || 'technical'}</span>
-                <span class="interview-q-diff">${q.difficulty || 'medium'}</span>
+                <span class="interview-q-cat">${esc(q.category || 'technical')}</span>
+                <span class="interview-q-diff">${esc(q.difficulty || 'medium')}</span>
             </div>
             <h3>Question ${index + 1}</h3>
-            <div class="interview-q-text">${q.question || q}</div>
+            <div class="interview-q-text">${esc(q.question || q)}</div>
             <textarea class="interview-textarea" id="interview-answer" placeholder="Type your answer... (be specific, use examples, and structure your response)"></textarea>
             <button class="btn btn-primary btn-sm" id="interview-submit-btn" onclick="submitInterviewAnswer()">
                 <i class="fas fa-check"></i> Submit Answer
@@ -771,7 +962,7 @@ async function submitInterviewAnswer() {
     } catch (err) {
         submitBtn.disabled = false;
         submitBtn.innerHTML = '<i class="fas fa-check"></i> Submit Answer';
-        showToast(err.message || 'Feedback failed', 'error');
+        notifyError(err, 'Feedback failed');
     }
 }
 
@@ -779,7 +970,7 @@ function renderInterviewFeedback(data) {
     const container = document.getElementById('interview-current-q');
     const feedbackDiv = document.getElementById('interview-feedback');
     feedbackDiv.classList.remove('hidden');
-    const score = data.score ?? 0;
+    const score = Number(data.score) || 0;
     const scoreColor = score >= 7 ? 'var(--accent-primary)' : score >= 4 ? '#eab308' : '#ef4444';
     const strengths = data.strengths || [];
     const improvements = data.improvements || [];
@@ -792,17 +983,17 @@ function renderInterviewFeedback(data) {
         </div>
         <div class="interview-fb-section">
             <h4>Feedback</h4>
-            <p>${data.feedback || 'Good answer!'}</p>
+            <p>${esc(data.feedback || 'Good answer!')}</p>
         </div>
     `;
     if (strengths.length) {
-        html += `<div class="interview-fb-section"><h4>Strengths</h4><ul>${strengths.map(s => `<li>${s}</li>`).join('')}</ul></div>`;
+        html += `<div class="interview-fb-section"><h4>Strengths</h4><ul>${strengths.map(s => `<li>${esc(s)}</li>`).join('')}</ul></div>`;
     }
     if (improvements.length) {
-        html += `<div class="interview-fb-section"><h4>Areas to Improve</h4><ul>${improvements.map(s => `<li>${s}</li>`).join('')}</ul></div>`;
+        html += `<div class="interview-fb-section"><h4>Areas to Improve</h4><ul>${improvements.map(s => `<li>${esc(s)}</li>`).join('')}</ul></div>`;
     }
     if (modelAnswer) {
-        html += `<div class="interview-fb-section"><h4>Model Answer</h4><div class="interview-model-answer">${window.marked ? marked.parse(modelAnswer) : modelAnswer}</div></div>`;
+        html += `<div class="interview-fb-section"><h4>Model Answer</h4><div class="interview-model-answer">${renderMarkdown(modelAnswer)}</div></div>`;
     }
 
     const total = interviewSession.total_questions || interviewSession.questions.length;
@@ -831,15 +1022,16 @@ async function finishInterview() {
         renderInterviewResults(data);
     } catch (err) {
         hideLoading();
-        showToast(err.message || 'Failed to load results', 'error');
+        notifyError(err, 'Failed to load results');
     }
 }
 
 function renderInterviewResults(data) {
     const container = document.getElementById('interview-questions');
-    const scores = (data.scores || []).filter(s => s !== null);
-    const total = data.total_questions || scores.length || 0;
-    const overall = data.overall_score ?? 0;
+    interviewSession = { ...(interviewSession || {}), scores: data.scores || [] };
+    const scores = (data.scores || []).filter(s => s !== null && s !== undefined).map(Number);
+    const total = data.total_questions || (data.scores || []).length || scores.length || 0;
+    const overall = Number(data.overall_score) || 0;
     const correct = scores.filter(s => s >= 7).length;
     const needsWork = scores.filter(s => s >= 4 && s < 7).length;
     const retry = scores.filter(s => s < 4).length;
@@ -852,13 +1044,13 @@ function renderInterviewResults(data) {
         <div class="interview-results glass-card">
             <h3><i class="fas fa-trophy" style="color:var(--accent-primary)"></i> Interview Complete!</h3>
             <div class="interview-results-score">
-                <div class="interview-results-big" style="color:${gradeColor}">${overall}/10</div>
+                <div class="interview-results-big" style="color:${gradeColor}">${esc(overall)}/10</div>
                 <div class="interview-results-grade">${grade}</div>
                 <div class="interview-results-bar-track"><div class="interview-results-bar-fill" style="width:${pct}%"></div></div>
             </div>
             <div class="interview-results-stats">
                 <div class="interview-result-stat">
-                    <div class="interview-result-num" style="color:var(--accent-primary)">${correct}</div>
+                    <div class="interview-result-num" style="color:var(--accent-primary)">${esc(correct)}</div>
                     <div class="interview-result-label">Strong</div>
                 </div>
                 <div class="interview-result-stat">
@@ -870,7 +1062,7 @@ function renderInterviewResults(data) {
                     <div class="interview-result-label">Needs Work</div>
                 </div>
                 <div class="interview-result-stat">
-                    <div class="interview-result-num">${total}</div>
+                    <div class="interview-result-num">${esc(total)}</div>
                     <div class="interview-result-label">Total</div>
                 </div>
             </div>
@@ -886,12 +1078,12 @@ function renderInterviewResults(data) {
 function retryWeakQuestions() {
     const container = document.getElementById('interview-questions');
     const scores = interviewSession.scores || [];
-    const weakIndices = scores.map((s, i) => s !== null && s < 7 ? i : null).filter(i => i !== null);
+    const weakIndices = scores.map((s, i) => s !== null && s !== undefined && s < 7 ? i : null).filter(i => i !== null);
     if (!weakIndices.length) {
         showToast('No weak questions to retry. Great job!', 'success');
         return;
     }
-    const q = interviewSession.questions[weakIndices[0]];
+    const q = interviewSession.questions[weakIndices[0]] || {};
     currentQuestionIndex = weakIndices[0];
     const total = interviewSession.questions.length;
     container.innerHTML = `
@@ -901,11 +1093,11 @@ function retryWeakQuestions() {
         </div>
         <div class="interview-question glass-card" id="interview-current-q">
             <div class="interview-q-meta">
-                <span class="interview-q-cat">${q.category}</span>
-                <span class="interview-q-diff">${q.difficulty}</span>
+                <span class="interview-q-cat">${esc(q.category || 'technical')}</span>
+                <span class="interview-q-diff">${esc(q.difficulty || 'medium')}</span>
             </div>
             <h3>Retry Question ${currentQuestionIndex + 1}</h3>
-            <div class="interview-q-text">${q.question}</div>
+            <div class="interview-q-text">${esc(q.question)}</div>
             <textarea class="interview-textarea" id="interview-answer" placeholder="Try again with a more detailed answer..."></textarea>
             <button class="btn btn-primary btn-sm" id="interview-submit-btn" onclick="submitInterviewAnswer()">
                 <i class="fas fa-check"></i> Submit Answer
@@ -999,7 +1191,7 @@ async function generateCoverLetter() {
         showToast('Cover letter generated', 'success');
     } catch (err) {
         hideLoading();
-        showToast('Generation failed', 'error');
+        notifyError(err, 'Generation failed');
     }
 }
 
@@ -1010,16 +1202,43 @@ function copyCoverLetter() {
 
 function renderCLHistory() {
     const list = document.getElementById('cl-history-list');
+    if (!clHistory.length) {
+        list.innerHTML = '<div class="empty-state" style="text-align:center;padding:24px;color:var(--text-muted)"><i class="fas fa-pen-fancy" style="font-size:1.8rem;margin-bottom:8px;display:block"></i>No cover letters yet — generate one and it will appear here.</div>';
+        return;
+    }
     list.innerHTML = clHistory.map((item, i) => `
         <div class="cl-history-card glass-card" onclick="showCLHistory(${i})">
             <div class="cl-history-icon"><i class="fas fa-pen-fancy"></i></div>
             <div class="cl-history-body">
-                <div class="cl-history-name">${item.company} — ${item.role}</div>
-                <div class="cl-history-detail">${item.tone} • ${item.date.toLocaleDateString()}</div>
+                <div class="cl-history-name">${esc(item.company)} — ${esc(item.role)}</div>
+                <div class="cl-history-detail">${esc(item.tone)} • ${esc(item.date.toLocaleDateString())}</div>
             </div>
             <i class="fas fa-chevron-right cl-history-arrow"></i>
         </div>
     `).join('');
+}
+
+async function loadCLHistory() {
+    try {
+        const data = await apiFetch(`${API_BASE}/cover-letters`).then(r => r.json());
+        const seen = new Set(clHistory.map(c => (c.content || '').trim()));
+        const fetched = [];
+        (data.cover_letters || []).forEach(c => {
+            const content = c.content || '';
+            if (!content.trim() || seen.has(content.trim())) return;
+            seen.add(content.trim());
+            const d = c.created_at ? new Date(c.created_at) : new Date();
+            fetched.push({
+                company: c.company_name || '',
+                role: c.job_title || '',
+                tone: c.tone || '',
+                content,
+                date: isNaN(d.getTime()) ? new Date() : d,
+            });
+        });
+        clHistory = clHistory.concat(fetched).sort((a, b) => b.date - a.date);
+    } catch (e) { /* apiFetch already notified; keep current list */ }
+    renderCLHistory();
 }
 
 function showCLHistory(index) {
@@ -1033,19 +1252,20 @@ function showCLHistory(index) {
 // ── Tailor Resume ──────────────────────────────────────────────────────────
 let tailoredResume = null;
 
-function initTailorResume() {
-    document.querySelectorAll('.job-card').forEach(card => {
-        const tailorBtn = card.querySelector('.btn-tailor');
-        if (tailorBtn) {
-            tailorBtn.addEventListener('click', () => {
-                const index = Array.from(card.parentElement.children).indexOf(card);
-                tailorResume(index);
-            });
-        }
-    });
+function _expRange(e) {
+    e = e || {};
+    const start = e.start_date || e.start || '';
+    const end = e.end_date || e.end || (e.current ? 'Present' : '');
+    return [start, end].filter(Boolean).join(' – ');
 }
 
-function tailorResume(index) {
+function initTailorResume() {
+    // Tailor buttons are rendered by renderJobs with inline onclick handlers.
+    const modal = document.getElementById('tailor-modal');
+    if (modal) modal.addEventListener('click', (e) => { if (e.target === modal) closeTailorModal(); });
+}
+
+async function tailorResume(index) {
     const job = jobsData[index];
     if (!job) return;
     if (!resumeData?.resume_id) return showToast('Upload a resume first to build your AI resume', 'info');
@@ -1053,7 +1273,7 @@ function tailorResume(index) {
     showLoading('Building your AI resume for this job...');
     try {
         const jobId = job.id || job.match?.job_id || job.job_id;
-        apiFetch(`${API_BASE}/resume-optimizer/tailor`, {
+        const res = await apiFetch(`${API_BASE}/resume-optimizer/tailor`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -1063,17 +1283,15 @@ function tailorResume(index) {
                 company_name: job.company || '',
                 job_description: job.description || '',
             }),
-        }).then(async res => {
-            const data = await res.json();
-            hideLoading();
-            if (!res.ok) return showToast(data.detail || data.error || 'Could not build your resume', 'error');
-            tailoredResume = data;
-            renderTailorModal(data);
-            showToast('AI resume built for this job', 'success');
         });
+        const data = await res.json();
+        tailoredResume = data;
+        renderTailorModal(data);
+        showToast('AI resume built for this job', 'success');
     } catch (err) {
+        notifyError(err, 'Could not build your AI resume');
+    } finally {
         hideLoading();
-        showToast(err.message || 'Could not build your AI resume', 'error');
     }
 }
 
@@ -1093,8 +1311,8 @@ function renderTailorModal(data) {
 
     let html = `
         <div class="ats-job-info">
-            <div class="ats-job-title">${o.target_role || 'AI Resume Builder'}</div>
-            <div class="ats-job-company">${o.target_company || ''}</div>
+            <div class="ats-job-title">${esc(o.target_role || data.job_title || 'AI Resume Builder')}</div>
+            <div class="ats-job-company">${esc(o.target_company || data.company_name || '')}</div>
         </div>`;
 
     if (changes.length) {
@@ -1114,13 +1332,13 @@ function renderTailorModal(data) {
 
     html += `<div class="tailor-preview">`;
     if (contact.name) html += `<div class="tailor-preview-name">${esc(contact.name)}</div>`;
-    if (contactBits.length) html += `<div class="tailor-preview-contact">${contactBits.map(esc).join(' &nbsp;•&nbsp; ')}</div>`;
+    if (contactBits.length) html += `<div class="tailor-preview-contact">${contactBits.map(x => esc(x)).join(' &nbsp;•&nbsp; ')}</div>`;
 
     if (o.summary) {
         html += `<div class="tailor-preview-block"><h5>Professional Summary</h5><p>${esc(o.summary)}</p></div>`;
     }
     if ((o.skills || []).length) {
-        html += `<div class="tailor-preview-block"><h5>Skills</h5><p>${o.skills.map(esc).join(' &nbsp;•&nbsp; ')}</p></div>`;
+        html += `<div class="tailor-preview-block"><h5>Skills</h5><p>${o.skills.map(x => esc(x)).join(' &nbsp;•&nbsp; ')}</p></div>`;
     }
     if (experience.length) {
         html += `<div class="tailor-preview-block"><h5>Professional Experience</h5>` + experience.map(e => `
@@ -1171,25 +1389,15 @@ function renderTailorModal(data) {
 }
 
 function closeTailorModal() {
-    document.getElementById('tailor-modal').classList.remove('show');
+    const m = document.getElementById('tailor-modal');
+    if (m) m.classList.remove('show');
 }
 
 async function downloadTailoredResume() {
     if (!tailoredResume?.optimized_id) return showToast('Build your AI resume first', 'info');
     showToast('Preparing DOCX...', 'info');
     try {
-        const headers = {};
-        const apiKey = localStorage.getItem('aiApiKey');
-        if (apiKey) headers['X-API-Key'] = apiKey;
-        const model = localStorage.getItem('aiModel');
-        if (model) headers['X-Model'] = model;
-
-        const res = await fetch(`${API_BASE}/resume-optimizer/${tailoredResume.optimized_id}/download`, { headers });
-        if (!res.ok) {
-            let msg = 'Download failed';
-            try { msg = (await res.json()).detail || msg; } catch (_) { }
-            throw new Error(msg);
-        }
+        const res = await apiFetch(`${API_BASE}/resume-optimizer/${encodeURIComponent(tailoredResume.optimized_id)}/download`);
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
@@ -1201,7 +1409,7 @@ async function downloadTailoredResume() {
         setTimeout(() => URL.revokeObjectURL(url), 5000);
         showToast('DOCX downloaded', 'success');
     } catch (err) {
-        showToast(err.message || 'Download failed', 'error');
+        notifyError(err, 'Download failed');
     }
 }
 
@@ -1209,39 +1417,58 @@ async function downloadTailoredResume() {
 // clHistory declared above
 
 function initHistory() {
-    // History section works without API key (like RoleMatcherAi)
-    const overlay = document.getElementById('api-key-overlay');
-    if (overlay) overlay.classList.add('hidden');
+    // History section works without API key; (re)load whenever it is opened
+    document.querySelectorAll('.nav-link[data-section="history"]').forEach(link => {
+        link.addEventListener('click', loadHistory);
+    });
 }
 
-function loadHistory() {
-    // Load history from the backend
-    apiFetch(`${API_BASE}/history`).then(r => r.json()).then(data => {
-        const list = document.getElementById('history-list');
+const _historyTypes = {
+    interview: ['Interview', 'comments'],
+    cover_letter: ['Cover Letter', 'pen-fancy'],
+    career_plan: ['Career Plan', 'route'],
+    optimized_resume: ['Tailored Resume', 'file-alt'],
+    job_search: ['Job Search', 'search'],
+};
+
+function formatHistoryDate(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '';
+    const diff = (Date.now() - d.getTime()) / 1000;
+    if (diff >= 0 && diff < 60) return 'just now';
+    if (diff >= 0 && diff < 3600) return Math.floor(diff / 60) + ' min ago';
+    if (diff >= 0 && diff < 86400) return Math.floor(diff / 3600) + ' h ago';
+    return d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
+}
+
+async function loadHistory() {
+    const list = document.getElementById('history-list');
+    if (!list) return;
+    const emptyEl = document.getElementById('history-empty');
+    try {
+        const data = await apiFetch(`${API_BASE}/history`).then(r => r.json());
         const items = data.items || [];
+        if (emptyEl) emptyEl.classList.toggle('hidden', items.length > 0);
         if (!items.length) {
-            list.innerHTML = '<div class="empty-state"><i class="fas fa-history"></i><p>No history yet</p></div>';
+            list.innerHTML = '';
             return;
         }
-        list.innerHTML = items.map(item => `
-            <div class="cl-history-card glass-card" onclick="showCLHistory(${i})">
-                <div class="cl-history-icon"><i class="fas fa-${item.icon}"></i></div>
+        list.innerHTML = items.map(item => {
+            const t = _historyTypes[item.type] || [item.type || 'Activity', 'history'];
+            return `
+            <div class="cl-history-card glass-card">
+                <div class="cl-history-icon"><i class="fas fa-${esc(t[1])}"></i></div>
                 <div class="cl-history-body">
-                    <div class="cl-history-name">${item.title}</div>
-                    <div class="cl-history-detail">${item.type} • ${item.created_at}</div>
+                    <div class="cl-history-name">${esc(item.title || t[0])} <span class="job-source">${esc(t[0])}</span></div>
+                    ${item.summary ? `<div class="cl-history-detail">${esc(item.summary)}</div>` : ''}
+                    <div class="cl-history-detail">${esc(formatHistoryDate(item.created_at))}</div>
                 </div>
-                <i class="fas fa-chevron-right cl-history-arrow"></i>
-            </div>
-        `).join('');
-    }).catch(err => showToast('Failed to load history', 'error'));
-}
-
-function showCLHistory(index) {
-    const item = clHistory[index];
-    if (!item) return;
-    document.getElementById('cl-result').classList.remove('hidden');
-    document.getElementById('cl-result-content').textContent = item.content;
-    document.getElementById('cl-result-meta').textContent = `${item.company} — ${item.role} — ${item.tone}`;
+            </div>`;
+        }).join('');
+    } catch (err) {
+        // apiFetch already toasted
+    }
 }
 
 // ── Reviews ────────────────────────────────────────────────────────────────
@@ -1280,7 +1507,7 @@ async function submitReview() {
         showToast('Thank you for your review!', 'success');
         await Promise.all([loadReviews(), loadHomeTestimonials()]);
     } catch (err) {
-        showToast(err.message || 'Failed to submit review', 'error');
+        notifyError(err, 'Failed to submit review');
     } finally {
         btn.disabled = false;
         btn.innerHTML = '<i class="fas fa-paper-plane"></i> Submit Review';
@@ -1288,12 +1515,13 @@ async function submitReview() {
 }
 
 function reviewAvatar(name) {
-    const parts = (name || 'U').trim().split(/\s+/);
-    return (parts[0][0] + (parts[1] ? parts[1][0] : '')).toUpperCase();
+    const parts = String(name || 'U').trim().split(/\s+/);
+    return ((parts[0] || 'U')[0] + (parts[1] ? parts[1][0] : '')).toUpperCase();
 }
 
 const _avatarColors = ['#3ecf8e', '#1aad6d', '#00c573', '#22c55e', '#17a566', '#15b070'];
 function avatarColor(name) {
+    name = String(name || 'U');
     let hash = 0;
     for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
     return _avatarColors[hash % _avatarColors.length];
@@ -1320,14 +1548,14 @@ async function loadReviews() {
         list.innerHTML = reviews.map(r => `
             <div class="review-card glass-card">
                 <div class="review-card-head">
-                    <div class="review-avatar" style="background:${avatarColor(r.name || 'U')}">${reviewAvatar(r.name)}</div>
+                    <div class="review-avatar" style="background:${avatarColor(r.name || 'U')}">${esc(reviewAvatar(r.name))}</div>
                     <div>
-                        <div class="review-name">${r.name || 'Anonymous'}${r.profession ? `<span class="review-profession"><i class="fas fa-briefcase"></i> ${r.profession}</span>` : ''}</div>
-                        <div class="review-date">${formatReviewDate(r.created_at)}</div>
+                        <div class="review-name">${esc(r.name || 'Anonymous')}${r.profession ? `<span class="review-profession"><i class="fas fa-briefcase"></i> ${esc(r.profession)}</span>` : ''}</div>
+                        <div class="review-date">${esc(formatReviewDate(r.created_at))}</div>
                     </div>
                     <div class="review-stars"><i class="fas fa-star"></i><i class="fas fa-star"></i><i class="fas fa-star"></i><i class="fas fa-star"></i><i class="fas fa-star"></i></div>
                 </div>
-                <p class="review-text">${r.review || ''}</p>
+                <p class="review-text">${esc(r.review || '')}</p>
             </div>
         `).join('');
     } catch (err) {
@@ -1346,12 +1574,12 @@ async function loadHomeTestimonials() {
         container.innerHTML = shuffled.map(r => `
             <div class="cf-testimonial glass-card">
                 <div class="cf-testi-quote"><i class="fas fa-quote-left"></i></div>
-                <p class="cf-testi-text">${r.review || ''}</p>
+                <p class="cf-testi-text">${esc(r.review || '')}</p>
                 <div class="cf-testi-author">
-                    <div class="cf-testi-avatar" style="background:${avatarColor(r.name || 'U')}">${reviewAvatar(r.name)}</div>
+                    <div class="cf-testi-avatar" style="background:${avatarColor(r.name || 'U')}">${esc(reviewAvatar(r.name))}</div>
                     <div>
-                        <div class="cf-testi-name">${r.name || 'Anonymous'}</div>
-                        <div class="cf-testi-role">${r.profession || r.email || ''}</div>
+                        <div class="cf-testi-name">${esc(r.name || 'Anonymous')}</div>
+                        <div class="cf-testi-role">${esc(r.profession || 'Verified user')}</div>
                     </div>
                 </div>
             </div>
@@ -1362,6 +1590,15 @@ async function loadHomeTestimonials() {
 }
 
 // ── Chat ────────────────────────────────────────────────────────────────────
+function openChat() {
+    const fab = document.getElementById('chat-fab');
+    const widget = document.getElementById('chat-widget');
+    if (fab) fab.classList.add('active');
+    if (widget) widget.classList.add('open');
+    const input = document.getElementById('chat-input');
+    if (input) input.focus();
+}
+
 function initChat() {
     const fab = document.getElementById('chat-fab');
     const widget = document.getElementById('chat-widget');
@@ -1402,40 +1639,48 @@ async function sendMessage() {
     messagesDiv.innerHTML += `
         <div class="chat-msg user">
             <div class="chat-msg-avatar human"><i class="fas fa-user"></i></div>
-            <div class="chat-msg-bubble">${msg}</div>
+            <div class="chat-msg-bubble">${esc(msg)}</div>
         </div>
     `;
 
     input.value = '';
     input.style.height = 'auto';
 
-    const meta = document.getElementById('chat-meta');
-    meta.innerHTML = '<div class="typing-indicator"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>';
+    const typingEl = document.createElement('div');
+    typingEl.className = 'chat-msg assistant';
+    typingEl.innerHTML = `
+        <div class="chat-msg-avatar ai"><i class="fas fa-robot"></i></div>
+        <div class="chat-msg-bubble"><div class="typing-indicator"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div></div>
+    `;
+    messagesDiv.appendChild(typingEl);
+    messagesDiv.scrollTop = messagesDiv.scrollHeight;
 
+    let replyHtml;
     try {
         const data = await apiFetch(`${API_BASE}/chat`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ message: msg }),
         }).then(r => r.json());
-        meta.innerHTML = '';
         const reply = data.reply || data.response || data.message || 'I could not process that request.';
-        messagesDiv.innerHTML += `
+        replyHtml = `
             <div class="chat-msg assistant">
                 <div class="chat-msg-avatar ai"><i class="fas fa-robot"></i></div>
-                <div class="chat-msg-bubble">${reply}</div>
+                <div class="chat-msg-bubble">${esc(reply)}</div>
             </div>
         `;
-        messagesDiv.scrollTop = messagesDiv.scrollHeight;
     } catch (err) {
-        meta.innerHTML = '';
-        messagesDiv.innerHTML += `
+        replyHtml = `
             <div class="chat-msg assistant">
                 <div class="chat-msg-avatar ai"><i class="fas fa-robot"></i></div>
-                <div class="chat-msg-bubble" style="color:#ef4444">Error: ${err.message || 'Connection failed. Please try again.'}</div>
+                <div class="chat-msg-bubble" style="color:#ef4444">Error: ${esc(err.message || 'Connection failed. Please try again.')}</div>
             </div>
         `;
+    } finally {
+        typingEl.remove();
     }
+    messagesDiv.innerHTML += replyHtml;
+    messagesDiv.scrollTop = messagesDiv.scrollHeight;
 }
 
 // ── FAQ ─────────────────────────────────────────────────────────────────────
@@ -1480,19 +1725,13 @@ function initLoader() {
 }
 
 // ── Init ────────────────────────────────────────────────────────────────────
+function safeInit(fn) {
+    try { fn(); } catch (err) { console.error('Init failed:', fn.name, err); }
+}
+
 document.addEventListener('DOMContentLoaded', () => {
-    initLoader();
-    initNavigation();
-    initSettings();
-    checkApiKeyRequired();
-    initResume();
-    initJobs();
-    initCareer();
-    initInterview();
-    initCoverLetter();
-    initChat();
-    initReviews();
-    initFAQ();
+    [initLoader, initNavigation, initSettings, checkApiKeyRequired, initResume, initJobs, initCareer,
+        initInterview, initCoverLetter, initTailorResume, initHistory, initChat, initReviews, initFAQ].forEach(safeInit);
 
     // Settings toggle icon
     const settingsToggle = document.getElementById('settings-toggle');

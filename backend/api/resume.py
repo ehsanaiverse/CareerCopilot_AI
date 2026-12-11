@@ -21,7 +21,8 @@ from backend.core.store import (
 )
 from backend.security.auth import get_current_user
 from backend.security.sanitization import sanitize_file_upload
-from backend.services.resume_parser import parse_resume_from_text
+from backend.core.ids import parse_uuid
+from backend.services.resume_parser import extract_text_from_bytes, parse_resume_from_text
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/resumes")
@@ -35,7 +36,10 @@ async def upload_resume(
     """Upload a resume file (PDF/DOCX/TXT). Parsing runs synchronously."""
     raw = await sanitize_file_upload(file)
 
-    _text = raw.decode("utf-8", errors="replace")[:100_000]
+    try:
+        _text = extract_text_from_bytes(raw, file.filename or "")[:100_000]
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     _text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", _text)
 
     resume_id = uuid.uuid4()
@@ -104,9 +108,10 @@ async def list_user_resumes(user: UserProfile = Depends(get_current_user)):
 
 @router.get("/{resume_id}")
 async def get_resume_detail(
-    resume_id: uuid.UUID,
+    resume_id: str,
     user: UserProfile = Depends(get_current_user),
 ):
+    resume_id = parse_uuid(resume_id, "resume_id")
     resume = get_resume(resume_id)
     if resume is None or resume.user_id != user.id:
         raise HTTPException(status_code=404, detail="Resume not found")
@@ -132,9 +137,10 @@ async def get_resume_detail(
 
 @router.delete("/{resume_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_resume_endpoint(
-    resume_id: uuid.UUID,
+    resume_id: str,
     user: UserProfile = Depends(get_current_user),
 ):
+    resume_id = parse_uuid(resume_id, "resume_id")
     resume = get_resume(resume_id)
     if resume is None or resume.user_id != user.id:
         raise HTTPException(status_code=404, detail="Resume not found")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import re
 from datetime import datetime
 
@@ -118,16 +119,81 @@ def _normalize_seniority(title: str, raw: str = "") -> str:
     return "mid"
 
 
+_AMBIGUOUS_CASE_SENSITIVE = {"r", "go"}
+_BOUNDARY_L = r"(?<![A-Za-z0-9])"
+_BOUNDARY_R = r"(?![A-Za-z0-9])"
+_SKILL_RE = re.compile(
+    _BOUNDARY_L
+    + "(?:"
+    + "|".join(
+        re.escape(k)
+        for k in sorted(_TECH_KEYWORDS - _AMBIGUOUS_CASE_SENSITIVE, key=lambda x: (-len(x), x))
+    )
+    + ")"
+    + _BOUNDARY_R,
+    re.IGNORECASE,
+)
+# "R" and "Go" only count when capitalised exactly (avoids the verb "go" / letter "r")
+_CASE_SENSITIVE_RE = re.compile(_BOUNDARY_L + r"(R|Go)" + r"(?![A-Za-z0-9&])")
+
+
 def _extract_skills_from_text(text: str) -> list[str]:
-    """Extract known tech skills from job description."""
-    text_lower = text.lower()
+    """Extract known tech skills from text using whole-word matching."""
+    if not text:
+        return []
     found: list[str] = []
     seen: set[str] = set()
-    for kw in sorted(_TECH_KEYWORDS, key=len, reverse=True):
-        if kw not in seen and re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", text_lower):
-            found.append(kw)
+    for m in _SKILL_RE.finditer(text):
+        kw = m.group(0).lower()
+        if kw not in seen:
             seen.add(kw)
+            found.append(kw)
+    for m in _CASE_SENSITIVE_RE.finditer(text):
+        kw = m.group(1).lower()
+        if kw not in seen:
+            seen.add(kw)
+            found.append(kw)
     return found
+
+
+# Generic words describing work mode / posting type rather than a role
+GENERIC_QUERY_WORDS: frozenset[str] = frozenset({
+    "remote", "remotely", "jobs", "job", "work", "working", "hybrid", "onsite",
+    "on-site", "wfh", "anywhere", "position", "positions", "hiring", "opening",
+    "openings", "full-time", "part-time", "full", "part", "time", "contract",
+})
+REMOTE_HINT_WORDS: frozenset[str] = frozenset({"remote", "remotely", "wfh", "anywhere"})
+
+
+def role_tokens(query: str) -> list[str]:
+    """Lower-cased query tokens without generic work-mode words."""
+    toks = re.findall(r"[a-z0-9][a-z0-9+#.\-]*", (query or "").lower())
+    return [t for t in toks if t not in GENERIC_QUERY_WORDS and len(t) > 1]
+
+
+_MOJIBAKE_RE = re.compile("\u00c2[\u00a0 ]|\u00c2(?=\\s)|[\u00a0\u200b]")
+_TAG_BREAK_RE = re.compile(r"</?(?:p|div|br|li|ul|ol|h[1-6]|tr)\b[^>]*>", re.IGNORECASE)
+
+
+def clean_description(text: str | None) -> str:
+    """Strip HTML tags/entities and mojibake from a job description."""
+    if not text:
+        return ""
+    text = str(text)
+    text = _html.unescape(text)
+    if "<" in text:
+        try:
+            from bs4 import BeautifulSoup
+
+            soup = BeautifulSoup(text, "html.parser")
+            for tag in soup(["script", "style"]):
+                tag.decompose()
+            text = soup.get_text(separator=" ")
+        except Exception:
+            text = re.sub(r"<[^>]+>", " ", text)
+    text = _MOJIBAKE_RE.sub(" ", text)
+    text = text.replace("\u00c2", "")
+    return re.sub(r"\s+", " ", text).strip()
 
 
 # ── Source Normalizers ────────────────────────────────────────────────────────
@@ -138,7 +204,7 @@ def normalize_remotive_job(raw: dict) -> Job:
     location, remote = _normalize_location(raw.get("candidate_required_location", "Remote"))
     salary_min, salary_max, currency = _parse_salary_range(raw.get("salary", ""))
     title = raw.get("title", "")
-    desc = raw.get("description", "")
+    desc = clean_description(raw.get("description", ""))
     tags = raw.get("tags", [])
     if isinstance(tags, list):
         skills = [t.lower().strip() for t in tags if isinstance(t, str)]
@@ -178,7 +244,7 @@ def normalize_jobicy_job(raw: dict) -> Job:
         f"${raw.get('annual_salary_min', '')} - ${raw.get('annual_salary_max', '')}"
     )
     title = raw.get("job_title", "")
-    desc = raw.get("job_description", "")
+    desc = clean_description(raw.get("job_description", ""))
     skills = _extract_skills_from_text(desc)
 
     posted = None
@@ -211,7 +277,7 @@ def normalize_linkedin_job(raw: dict) -> Job:
     """Normalize a LinkedIn job listing dict."""
     location, remote = _normalize_location(raw.get("location", ""))
     title = raw.get("title", "")
-    desc = raw.get("description", "")
+    desc = clean_description(raw.get("description", ""))
     skills = _extract_skills_from_text(desc)
 
     posted = None
@@ -245,7 +311,9 @@ def normalize_generic_job(raw: dict) -> Job:
     title_field = _first_nonempty(raw, "title", "job_title", "position", "role", "name")
     company_field = _first_nonempty(raw, "company", "company_name", "employer", "organization")
     location_field = _first_nonempty(raw, "location", "job_location", "city", "region")
-    desc_field = _first_nonempty(raw, "description", "job_description", "about", "details", "body")
+    desc_field = clean_description(
+        _first_nonempty(raw, "description", "job_description", "about", "details", "body")
+    )
     url_field = _first_nonempty(raw, "url", "source_url", "link", "apply_url", "job_url")
     salary_raw = _first_nonempty(raw, "salary", "salary_range", "compensation", "pay", "")
     emp_type = _first_nonempty(raw, "employment_type", "job_type", "type", "employmentType", "")

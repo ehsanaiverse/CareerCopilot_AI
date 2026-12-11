@@ -45,8 +45,18 @@
     ];
     const ICON_GLYPHS = [
         '\uf15c', '\uf085', '\uf5ee', '\uf0b1', '\uf3ed',
-        '\uf201', '\uf6aa', '\uf086', '\uf2b6', '\uf544'
+        '\uf201', '\uf0ae', '\uf086', '\uf2b6', '\uf544'
     ];
+
+    var fontReady = false;
+    (function loadIconFont() {
+        var done = function () { fontReady = true; };
+        if (document.fonts && document.fonts.load) {
+            document.fonts.load('900 16px "Font Awesome 6 Free"').then(done, done);
+        } else {
+            done();
+        }
+    })();
 
     function noise(seed) {
         return (Math.sin(seed * 127.1 + seed * 311.7) * 43758.5453) % 1;
@@ -209,9 +219,11 @@
             ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
 
             ctx.fillStyle = colors.nodeIcon + (0.2 + mouseGlow * 0.15) + ')';
-            ctx.font = (n.r * 0.6) + 'px "Font Awesome 6 Free"';
             ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-            ctx.fillText(n.glyph, n.x, n.y);
+            if (fontReady) {
+                ctx.font = '900 ' + (n.r * 0.6) + 'px "Font Awesome 6 Free"';
+                ctx.fillText(n.glyph, n.x, n.y);
+            }
 
             ctx.fillStyle = colors.nodeLabel + (0.2 + mouseGlow * 0.1) + ')';
             ctx.font = '500 ' + fontSize + 'px Inter, sans-serif';

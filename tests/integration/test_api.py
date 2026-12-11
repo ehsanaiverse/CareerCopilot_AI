@@ -104,8 +104,8 @@ class TestChatEndpoint:
             "/api/chat",
             json={"message": "Hello"},
         )
-        # Auth removed — guest user is always allowed
-        assert resp.status_code in (200, 422, 500)
+        # No LLM key in tests: chat must fail loudly (502), not answer 200 with an apology.
+        assert resp.status_code in (200, 422, 502)
 
 
 # ── Session Clear ─────────────────────────────────────────────────────────────

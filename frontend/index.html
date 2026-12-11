@@ -311,7 +311,7 @@
                             <p>See how your resume scores against ATS</p>
                             <span class="cf-action-link">Start now <i class="fas fa-arrow-right"></i></span>
                         </button>
-                        <button class="cf-action-card glass-card" id="action-chat" onclick="navigateTo('chat')">
+                        <button class="cf-action-card glass-card" id="action-chat" onclick="openChat()">
                             <div class="cf-action-card-icon"><i class="fas fa-comments"></i></div>
                             <h4>AI Coach</h4>
                             <p>Chat with your personal career assistant</p>
@@ -418,9 +418,11 @@
                             </div>
                             <p>Your AI-powered career command center. Analyze resumes, find jobs, and build your career with confidence.</p>
                             <div class="cf-footer-social">
-                                <a href="#"><i class="fab fa-twitter"></i></a>
-                                <a href="#"><i class="fab fa-linkedin"></i></a>
-                                <a href="#"><i class="fab fa-github"></i></a>
+                                <a href="https://x.com/ehsanaiverse" target="_blank" rel="noopener noreferrer" aria-label="X" title="X"><i class="fa-brands fa-x-twitter"></i></a>
+                                <a href="https://www.linkedin.com/in/ehsanaiverse" target="_blank" rel="noopener noreferrer" aria-label="LinkedIn" title="LinkedIn"><i class="fa-brands fa-linkedin-in"></i></a>
+                                <a href="https://github.com/ehsanaiverse" target="_blank" rel="noopener noreferrer" aria-label="GitHub" title="GitHub"><i class="fa-brands fa-github"></i></a>
+                                <a href="https://www.instagram.com/ehsanaiverse" target="_blank" rel="noopener noreferrer" aria-label="Instagram" title="Instagram"><i class="fa-brands fa-instagram"></i></a>
+                                <a href="https://discord.com/users/1450082729881505824" target="_blank" rel="noopener noreferrer" aria-label="Discord" title="Discord"><i class="fa-brands fa-discord"></i></a>
                             </div>
                         </div>
                         <div class="cf-footer-col">
@@ -915,7 +917,8 @@
                                     <option value="gemini/gemini-2.5-flash">Gemini 2.5 Flash</option>
                                     <option value="gemini/gemini-2.5-flash-lite">Gemini 2.5 Flash Lite</option>
                                     <option value="openai/gpt-4o-mini">GPT-4o Mini</option>
-                                    <option value="groq/llama-3.3-70b-versatile">Llama 3.3 70B</option>
+                                    <option value="groq/openai/gpt-oss-20b">GPT-OSS 20B (fast)</option>
+                                    <option value="groq/openai/gpt-oss-120b">GPT-OSS 120B</option>
                                     <option value="deepseek/deepseek-chat">DeepSeek V3</option>
                                     <option value="qwen/qwen-turbo">Qwen Turbo</option>
                                     <option value="__custom__">Custom (type exact model name)</option>
@@ -935,6 +938,7 @@
                                 <i class="fas fa-key"></i>
                                 <input type="password" id="settings-api-key" placeholder="Paste your API key">
                             </div>
+                            <div id="settings-key-hint" style="color:#f59e0b;font-size:0.75rem;margin-top:4px"></div>
                         </div>
                         <button class="btn btn-primary" id="settings-save-model"><i class="fas fa-save"></i> Save Model Settings</button>
                     </div>
@@ -1000,6 +1004,20 @@
                 <button class="ats-modal-close" onclick="closeAtsModal()"><i class="fas fa-times"></i></button>
             </div>
             <div class="ats-modal-body" id="ats-modal-body"></div>
+        </div>
+    </div>
+
+    <!-- Tailor Resume Modal -->
+    <div class="ats-modal" id="tailor-modal">
+        <div class="ats-modal-card tailor-modal-card">
+            <div class="ats-modal-head">
+                <div><h3><i class="fas fa-wand-magic-sparkles" style="color:var(--accent-primary)"></i> Tailored Resume</h3></div>
+                <div class="tailor-modal-actions">
+                    <button class="btn btn-primary btn-sm" id="tailor-download-btn" style="display:none" onclick="downloadTailoredResume()"><i class="fas fa-download"></i> Download DOCX</button>
+                    <button class="ats-modal-close" onclick="closeTailorModal()" aria-label="Close"><i class="fas fa-times"></i></button>
+                </div>
+            </div>
+            <div class="ats-modal-body" id="tailor-modal-body"></div>
         </div>
     </div>
 

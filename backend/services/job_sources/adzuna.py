@@ -93,7 +93,8 @@ class AdzunaSource(AbstractJobSource):
         title = raw.get("title", "")
         company = raw.get("company", {}).get("display_name", "")
         location = raw.get("location", {}).get("display_name", "")
-        desc = raw.get("description", "")
+        from backend.services.job_normalizer import clean_description
+        desc = clean_description(raw.get("description", ""))
         url = raw.get("redirect_url", "")
 
         # Adzuna provides salary data

@@ -119,19 +119,29 @@ class EmbeddingService:
         self._vectorizer = TFIDFVectorizer(max_features=max_features)
         self._cache = EmbeddingCache()
         self._fitted = False
+        self._auto_fitted = False
         self._corpus: list[str] = []
 
     def fit(self, corpus: Sequence[str]) -> None:
-        """Fit the vectorizer on a corpus of documents."""
+        """Explicitly fit the vectorizer on a corpus (kept until fit() is called again)."""
         self._vectorizer.fit(list(corpus))
         self._corpus = list(corpus)
         self._fitted = True
+        self._auto_fitted = False
+        self._cache = EmbeddingCache()
+
+    def _auto_fit(self, texts: Sequence[str]) -> None:
+        """Fit on the given texts without making that vocabulary permanent."""
+        self._vectorizer.fit(list(texts))
+        self._corpus = list(texts)
+        self._fitted = True
+        self._auto_fitted = True
         self._cache = EmbeddingCache()
 
     def ensure_fit(self, texts: Sequence[str]) -> None:
-        """Fit if not already fitted."""
+        """Fit if there is no vocabulary yet (auto-fitted vocabularies are refit on batches)."""
         if not self._fitted:
-            self.fit(texts)
+            self._auto_fit(texts)
 
     def generate_embedding(self, text: str) -> list[float]:
         """Generate an embedding for a single text string. Returns list[float]."""
@@ -156,27 +166,44 @@ class EmbeddingService:
 
     def batch_embed(self, texts: Sequence[str]) -> list[list[float]]:
         """Batch-embed a list of texts."""
+        texts = list(texts)
+        if not texts:
+            return []
+        if not self._fitted or self._auto_fitted:
+            # Fresh vocabulary for this batch so every text is projected consistently
+            self._auto_fit(texts)
         results: list[list[float]] = []
-        uncached_indices: list[int] = []
-        uncached_texts: list[str] = []
-
-        for i, t in enumerate(texts):
+        for t in texts:
             cached = self._cache.get(t)
-            if cached is not None:
-                results.append(cached.tolist())
-            else:
-                results.append([])
-                uncached_indices.append(i)
-                uncached_texts.append(t)
-
-        if uncached_texts:
-            self.ensure_fit(uncached_texts)
-            new_vecs = self._vectorizer.transform(uncached_texts)
-            for idx, vec in zip(uncached_indices, new_vecs):
-                self._cache.set(texts[idx], vec)
-                results[idx] = vec.tolist()
-
+            if cached is None:
+                cached = self._vectorizer.transform([t])[0]
+                self._cache.set(t, cached)
+            results.append(cached.tolist())
         return results
+
+
+def tfidf_similarities(query: str, documents: Sequence[str]) -> list[float]:
+    """Cosine similarity of ``query`` against each document using ONE TF-IDF fit
+    over [query] + documents. Stateless (does not touch the global service)."""
+    docs = list(documents)
+    if not docs:
+        return []
+    vec = TFIDFVectorizer(max_features=20000)
+    mat = vec.fit_transform([query or ""] + docs)
+    q = mat[0]
+    # rows are L2-normalised (or zero), so the dot product is the cosine
+    return [float(max(0.0, np.dot(q, row))) for row in mat[1:]]
+
+
+def minmax_scale(values: Sequence[float]) -> list[float]:
+    """Rescale to 0-1 across the set; unchanged when all values are equal."""
+    vals = list(values)
+    if not vals:
+        return []
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 1e-12:
+        return vals
+    return [(v - lo) / (hi - lo) for v in vals]
 
 
 # ── Module-level singleton ────────────────────────────────────────────────────

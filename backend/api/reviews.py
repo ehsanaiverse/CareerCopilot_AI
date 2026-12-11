@@ -37,6 +37,11 @@ def _review_dict(rid: uuid.UUID, body: _ReviewBody, user_id: uuid.UUID) -> dict:
     }
 
 
+def _public(review: dict) -> dict:
+    """Strip private fields (email, user_id) before returning a review."""
+    return {k: v for k, v in review.items() if k not in ("email", "user_id")}
+
+
 @router.post("", status_code=201)
 async def create_review(body: _ReviewBody, user: UserProfile = Depends(get_current_user)):
     """Add a new public review."""
@@ -50,7 +55,7 @@ async def create_review(body: _ReviewBody, user: UserProfile = Depends(get_curre
     rid = uuid.uuid4()
     review = _review_dict(rid, body, user.id)
     store_generic(_reviews, rid, review)
-    return review
+    return _public(review)
 
 
 @router.get("")
@@ -58,4 +63,4 @@ async def list_reviews(user: UserProfile = Depends(get_current_user)):
     """List all public reviews, newest first."""
     reviews = list_all_generic(_reviews)
     reviews.sort(key=lambda r: r.get("created_at", ""), reverse=True)
-    return {"reviews": reviews}
+    return {"reviews": [_public(r) for r in reviews]}

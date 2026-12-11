@@ -11,11 +11,13 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from typing import Annotated
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from backend.core.errors import LLMUnavailableError, llm_error_detail
+from backend.core.ids import parse_uuid
 from backend.core.schemas import UserProfile
 from backend.core.store import _interviews, get_resume, get_generic, store_generic
 from backend.services.llm_service import ModelRouter, TaskCategory
@@ -28,16 +30,27 @@ router = APIRouter(prefix="/interviews")
 _router = ModelRouter()
 
 
+_MAX_ANSWER_CHARS = 5000
+_MAX_JD_CHARS = 8000
+
+
 class _StartBody(BaseModel):
     resume_id: str | None = None
     job_role: str | None = None
-    job_description: str | None = None
+    job_description: str | None = Field(default=None, max_length=_MAX_JD_CHARS)
     interview_type: str = "mixed"  # technical | behavioral | mixed
 
 
 class _AnswerBody(BaseModel):
     question_index: int
-    answer: str
+    answer: str = Field(max_length=_MAX_ANSWER_CHARS)
+
+
+def _owned_session(interview_id: uuid.UUID, user: UserProfile) -> dict:
+    session = get_generic(_interviews, interview_id)
+    if session is None or str(session.get("user_id")) != str(user.id):
+        raise HTTPException(status_code=404, detail="Interview session not found")
+    return session
 
 
 @router.post("", status_code=201)
@@ -45,12 +58,12 @@ async def start_interview(body: _StartBody, user: UserProfile = Depends(get_curr
     """Create an interview session and generate questions."""
     role = (body.job_role or "").strip() or "software engineer"
     interview_type = body.interview_type or "mixed"
-    resume_id = uuid.UUID(body.resume_id) if body.resume_id else None
+    resume_id = parse_uuid(body.resume_id, "resume_id") if body.resume_id else None
 
     resume_profile = {}
     if resume_id:
         resume = get_resume(resume_id)
-        if resume is not None:
+        if resume is not None and resume.user_id == user.id:
             resume_profile = resume.parsed_profile or {}
 
     questions = await _generate_questions(
@@ -73,7 +86,7 @@ async def start_interview(body: _StartBody, user: UserProfile = Depends(get_curr
         "scores": [],
         "total_questions": len(questions),
         "status": "in_progress",
-        "created_at": str(uuid.uuid4()),
+        "created_at": datetime.now(timezone.utc).isoformat(),
     })
 
     return {
@@ -86,14 +99,12 @@ async def start_interview(body: _StartBody, user: UserProfile = Depends(get_curr
 @router.post("/{interview_id}/answer")
 async def submit_answer(interview_id: uuid.UUID, body: _AnswerBody, user: UserProfile = Depends(get_current_user)):
     """Evaluate the user's answer and store the result."""
-    session = get_generic(_interviews, interview_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+    session = _owned_session(interview_id, user)
 
     questions = session.get("questions", [])
     idx = body.question_index
     if idx < 0 or idx >= len(questions):
-        raise HTTPException(status_code=400, detail="Invalid question index")
+        raise HTTPException(status_code=422, detail="Invalid question index")
 
     question = questions[idx]
     answer = body.answer.strip()
@@ -137,9 +148,7 @@ async def submit_answer(interview_id: uuid.UUID, body: _AnswerBody, user: UserPr
 
 @router.get("/{interview_id}")
 async def get_interview(interview_id: uuid.UUID, user: UserProfile = Depends(get_current_user)):
-    session = get_generic(_interviews, interview_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+    session = _owned_session(interview_id, user)
 
     scores = [s for s in session.get("scores", []) if s is not None]
     overall = round(sum(scores) / len(scores), 1) if scores else 0
@@ -160,9 +169,7 @@ async def get_interview(interview_id: uuid.UUID, user: UserProfile = Depends(get
 
 @router.get("/{interview_id}/feedback")
 async def get_feedback(interview_id: uuid.UUID, user: UserProfile = Depends(get_current_user)):
-    session = get_generic(_interviews, interview_id)
-    if session is None:
-        raise HTTPException(status_code=404, detail="Interview session not found")
+    session = _owned_session(interview_id, user)
 
     scores = [s for s in session.get("scores", []) if s is not None]
     overall = round(sum(scores) / len(scores), 1) if scores else 0
@@ -231,11 +238,33 @@ async def _generate_questions(
             )
         # If we got too few, pad with fallbacks
         while len(questions) < 15:
-            questions.append(_fallback_question(role, len(questions)))
+            fb = _fallback_question(role, len(questions))
+            fb["llm_used"] = False
+            questions.append(fb)
         return questions[:15]
     except Exception as exc:
-        logger.error("Question generation failed: %s", exc)
-        return [_fallback_question(role, i) for i in range(15)]
+        logger.error("Question generation failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=502, detail=llm_error_detail(exc)
+        ) from exc
+
+
+_LABELS = r"(?:easy|medium|hard|technical|behavioral|behavioural|system[ _-]?design|resume(?:[ -]based)?)"
+_LEADING_LABELS = re.compile(rf"^(?:\s*(?:{_LABELS})\b\s*[:\-–—,.)]*\s*)+", re.I)
+
+
+def _strip_labels(content: str) -> str:
+    """Remove leading [TAG]s and bare category/difficulty words from question text."""
+    prev = None
+    while prev != content:
+        prev = content
+        content = re.sub(r"^\s*\[[^\]]*\]\s*", "", content)
+        content = re.sub(r"^\s*\((?:%s)[^)]*\)\s*" % _LABELS, "", content, flags=re.I)
+        m = _LEADING_LABELS.match(content)
+        # only strip a bare label word when something sensible remains
+        if m and len(content) > m.end():
+            content = content[m.end():]
+    return content.strip(" :-.")
 
 
 def _parse_questions(text: str) -> list[dict]:
@@ -293,7 +322,7 @@ def _parse_questions(text: str) -> list[dict]:
             content,
             flags=re.I,
         )
-        content = content.strip(" :-.")
+        content = _strip_labels(content)
 
         if not content:
             continue
@@ -365,14 +394,10 @@ async def _evaluate_answer(question: dict, answer: str) -> dict:
         )
         return _parse_evaluation(str(result))
     except Exception as exc:
-        logger.warning("Answer evaluation failed: %s", exc)
-        return {
-            "score": 5,
-            "feedback": "Evaluation temporarily unavailable.",
-            "strengths": [],
-            "improvements": [],
-            "model_answer": "",
-        }
+        logger.warning("Answer evaluation failed: %s", type(exc).__name__)
+        raise HTTPException(
+            status_code=502, detail=llm_error_detail(exc)
+        ) from exc
 
 
 def _parse_evaluation(text: str) -> dict:
@@ -388,12 +413,9 @@ def _parse_evaluation(text: str) -> dict:
         line = line.strip()
         if not line:
             continue
-        if line.upper().startswith("SCORE:"):
-            try:
-                score = int(line.split(":", 1)[1].strip())
-                score = max(1, min(10, score))
-            except ValueError:
-                score = 5
+        if re.match(r"^[#*\s]*SCORE\b", line, re.I):
+            m = re.search(r"(\d+(?:\.\d+)?)", line)
+            score = max(1, min(10, round(float(m.group(1))))) if m else 5
             section = None
         elif line.upper().startswith("STRENGTHS") or line.upper().startswith("STRENGTH:"):
             section = "strengths"

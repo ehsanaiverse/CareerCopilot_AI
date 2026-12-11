@@ -17,8 +17,9 @@ from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 
+from backend.core.errors import LLMUnavailableError
 from backend.core.state import ChatState
-from backend.services.llm_service import ModelRouter, TaskCategory
+from backend.services.llm_service import ModelRouter, TaskCategory, sanitize_error
 
 logger = logging.getLogger(__name__)
 
@@ -208,6 +209,32 @@ async def _get_resume_context(user_id) -> str:
     return " | ".join(parts)
 
 
+async def _get_career_plan_context(state: ChatState) -> str:
+    """Short text summary of the user's most recent stored career plan."""
+    from backend.core.store import _career_plans, list_generic
+    from uuid import UUID as _UUID
+
+    user_id = state.get("user_id")
+    if user_id is None:
+        return "no plan yet"
+    uid = _UUID(str(user_id)) if not isinstance(user_id, _UUID) else user_id
+    plans = list_generic(_career_plans, uid)
+    if not plans:
+        return "no plan yet"
+    latest = plans[-1]  # dicts keep insertion order, so the last one is the newest
+    plan = latest.get("plan") or {}
+    parts = [f"Target role: {latest.get('target_role', 'N/A')}"]
+    if plan.get("current_state"):
+        parts.append(f"Current state: {str(plan['current_state'])[:200]}")
+    gaps = [g.get("skill", "") for g in plan.get("skill_gaps", []) if isinstance(g, dict) and g.get("skill")]
+    if gaps:
+        parts.append(f"Skill gaps: {', '.join(gaps[:8])}")
+    steps = [st.get("title", "") for st in plan.get("roadmap_steps", []) if isinstance(st, dict) and st.get("title")]
+    if steps:
+        parts.append(f"Roadmap: {' > '.join(steps[:8])}")
+    return " | ".join(parts)
+
+
 async def _search_jobs_context(state: ChatState) -> str:
     """Search for jobs matching the user's profile."""
     from backend.services.job_sources.manager import JobSourceManager
@@ -283,8 +310,17 @@ async def generate_response_node(state: ChatState) -> dict:
 
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": message},
     ]
+    history = [
+        {"role": m["role"], "content": str(m.get("content", ""))}
+        for m in (context.get("conversation_history") or [])
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant") and m.get("content")
+    ][-10:]
+    # The API layer appends the current message to the history before the call; avoid duplicating it
+    if history and history[-1]["role"] == "user" and history[-1]["content"] == message:
+        history = history[:-1]
+    messages.extend(history)
+    messages.append({"role": "user", "content": message})
 
     try:
         result = await _router.complete(
@@ -293,8 +329,10 @@ async def generate_response_node(state: ChatState) -> dict:
         )
         response = str(result)
     except Exception as exc:
-        logger.error("LLM response generation failed: %s", exc)
-        raise RuntimeError(f"Failed to generate chat response: {exc}") from exc
+        logger.error("LLM response generation failed: %s", sanitize_error(exc)[:200])
+        if isinstance(exc, LLMUnavailableError):
+            raise
+        raise RuntimeError("Failed to generate chat response") from exc
 
     messages_history = list(state.get("messages", []))
     messages_history.append({"role": "user", "content": message})

@@ -33,6 +33,44 @@
 
 ---
 
+
+## Screenshots
+
+| Home | Job Matching |
+|---|---|
+| ![Home](docs/screenshots/home.svg) | ![Job Matching](docs/screenshots/jobs.svg) |
+
+| Career Plan | Settings (Bring Your Own Key) |
+|---|---|
+| ![Career Plan](docs/screenshots/career-plan.svg) | ![Settings](docs/screenshots/settings.svg) |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TB
+    U[User Browser] --> FE[Vanilla JS Frontend<br/>frontend/]
+    FE -->|REST /api| API[FastAPI Backend<br/>backend/main.py + backend/api/]
+    API --> ORCH[LangGraph Orchestrator<br/>backend/graphs/orchestrator.py]
+    ORCH --> G1[Resume Parser Graph]
+    ORCH --> G2[Job Matcher Graph]
+    ORCH --> G3[ATS Analyzer Graph]
+    ORCH --> G4[Career Strategist Graph]
+    ORCH --> G5[Interview Coach Graph]
+    ORCH --> G6[Chat + Cover Letter Graphs]
+    G1 & G2 & G3 & G4 & G5 & G6 --> SVC[Services Layer<br/>backend/services/]
+    SVC --> LLM[LLM Providers - BYOK<br/>Gemini / OpenAI / Groq / DeepSeek / Qwen]
+    SVC --> JOBS[Job Sources<br/>LinkedIn / Remotive / Jobicy]
+    API --> STORE[(In-Memory Store<br/>backend/store)]
+    API --> PDF[PDF / DOCX Export]
+    subgraph Deploy[Deployment]
+        GH[GitHub Actions CI<br/>244 tests, Python 3.11/3.12] -->|checks pass| RENDER[Render - Docker<br/>auto-deploy from main]
+    end
+```
+
+---
+
 ## Overview
 
 **CareerCopilot AI** is a multi-workflow AI system that automates every stage of the modern job search. Built on **LangGraph** and **LangChain**, it deploys six specialized workflows — **Resume Parser**, **Job Matcher**, **ATS Analyzer**, **Career Strategist**, **Interview Coach**, and **Chat Assistant** — that work together through shared state to find your dream roles, optimize your resume, and build a personalized career roadmap.

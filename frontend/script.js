@@ -1725,40 +1725,13 @@ function initLoader() {
 }
 
 // ── Init ────────────────────────────────────────────────────────────────────
-// Footer social: Discord has no profile URL, so clicking copies the username.
-function initSocialLinks() {
-    const discord = document.getElementById('social-discord');
-    if (!discord) return;
-    const username = 'ehsanaiverse';
-    discord.addEventListener('click', async (e) => {
-        e.preventDefault();
-        try {
-            await navigator.clipboard.writeText(username);
-        } catch (_) {
-            // Clipboard API unavailable (e.g. plain http): fall back to a temporary textarea.
-            const ta = document.createElement('textarea');
-            ta.value = username;
-            ta.setAttribute('readonly', '');
-            ta.style.position = 'fixed';
-            ta.style.opacity = '0';
-            document.body.appendChild(ta);
-            ta.select();
-            let ok = false;
-            try { ok = document.execCommand('copy'); } catch (_) { ok = false; }
-            ta.remove();
-            if (!ok) { showToast('Could not copy. Discord username: ' + username, 'info'); return; }
-        }
-        showToast('Discord username copied: ' + username, 'success');
-    });
-}
-
 function safeInit(fn) {
     try { fn(); } catch (err) { console.error('Init failed:', fn.name, err); }
 }
 
 document.addEventListener('DOMContentLoaded', () => {
     [initLoader, initNavigation, initSettings, checkApiKeyRequired, initResume, initJobs, initCareer,
-        initInterview, initCoverLetter, initTailorResume, initHistory, initChat, initReviews, initFAQ, initSocialLinks].forEach(safeInit);
+        initInterview, initCoverLetter, initTailorResume, initHistory, initChat, initReviews, initFAQ].forEach(safeInit);
 
     // Settings toggle icon
     const settingsToggle = document.getElementById('settings-toggle');

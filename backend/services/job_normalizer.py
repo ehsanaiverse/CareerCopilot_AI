@@ -124,7 +124,7 @@ def _extract_skills_from_text(text: str) -> list[str]:
     found: list[str] = []
     seen: set[str] = set()
     for kw in sorted(_TECH_KEYWORDS, key=len, reverse=True):
-        if kw not in seen and kw in text_lower:
+        if kw not in seen and re.search(r"(?<![a-z0-9])" + re.escape(kw) + r"(?![a-z0-9])", text_lower):
             found.append(kw)
             seen.add(kw)
     return found

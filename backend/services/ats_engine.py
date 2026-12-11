@@ -67,7 +67,7 @@ def _keyword_score(resume_text: str, job_keywords: list[str]) -> tuple[float, li
 
 def _skill_score(resume_skills: list[str], job_keywords: list[str]) -> tuple[float, list[str]]:
     resume_set = {s.lower() for s in resume_skills}
-    job_set = {k.lower() for k in job_keywords}
+    job_set = {k.lower() for k in job_keywords if " " not in k}
 
     # Include aliases
     _ALIASES: dict[str, set[str]] = {
@@ -156,8 +156,8 @@ def _format_score(resume_profile: ResumeProfile, resume_text: str) -> float:
 
 def _extract_required_years(job_description: str) -> float:
     patterns = [
-        re.compile(r"(\d+)\+?\s*years?\s*(?:of\s+)?(?:experience|exp)", re.I),
         re.compile(r"(\d+)\s*to\s*(\d+)\s*years?\s*(?:of\s+)?(?:experience|exp)", re.I),
+        re.compile(r"(\d+)\+?\s*years?\s*(?:of\s+)?(?:experience|exp)", re.I),
     ]
     for pat in patterns:
         m = pat.search(job_description)

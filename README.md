@@ -1,5 +1,6 @@
 <div align="center">
 
+<a href="https://github.com/ehsanaiverse/CareerCopilot_AI/actions/workflows/ci.yml"><img src="https://github.com/ehsanaiverse/CareerCopilot_AI/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
 <img src="https://img.shields.io/badge/Status-Active-brightgreen?style=for-the-badge&logo=amazonwebservices" alt="Active"/>
 <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python"/>
 <img src="https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI"/>

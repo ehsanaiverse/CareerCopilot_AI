@@ -16,6 +16,26 @@ def _norm(raw: str) -> str:
     return normalize_skill(raw)
 
 
+def readable_skill(raw: str) -> str:
+    """Human-readable display name: split CamelCase/concatenated-case, collapse spaces, lowercase.
+
+    Matching uses the normalized key (_norm); this is only what the user sees.
+    """
+    s = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(raw).strip())  # "DataAnalysis" -> "Data Analysis"
+    s = re.sub(r"[_\s]+", " ", s).strip().lower()
+    return s
+
+
+def _display_map(*groups) -> dict[str, str]:
+    """normalized key -> readable display name (first one seen wins)."""
+    out: dict[str, str] = {}
+    for group in groups:
+        for raw in group:
+            key = _norm(readable_skill(raw))
+            out.setdefault(key, readable_skill(raw))
+    return out
+
+
 # ── Market Demand Estimation ──────────────────────────────────────────────────
 
 
@@ -52,8 +72,10 @@ def analyze_skill_gaps(
 
     Priority: 1 (highest) to 5 (lowest), based on market demand + role requirement.
     """
-    resume_set = {_norm(s) for s in resume_skills}
-    role_set = {_norm(s) for s in target_role_skills}
+    resume_set = {_norm(readable_skill(s)) for s in resume_skills}
+    role_set = {_norm(readable_skill(s)) for s in target_role_skills}
+    display = _display_map(resume_skills, target_role_skills, market_skills.keys())
+    shown = lambda key: display.get(key, key)  # noqa: E731
 
     gaps: list[SkillGap] = []
     seen: set[str] = set()
@@ -65,7 +87,7 @@ def analyze_skill_gaps(
         demand = _estimate_market_demand(skill, market_skills)
         priority = _priority_from_demand(demand, is_required=True)
         gaps.append(SkillGap(
-            skill=skill,
+            skill=shown(skill),
             required_level=ProficiencyLevel.intermediate,
             priority=priority,
             market_demand=demand,
@@ -78,7 +100,7 @@ def analyze_skill_gaps(
             continue
         demand = _estimate_market_demand(skill, market_skills)
         gaps.append(SkillGap(
-            skill=skill,
+            skill=shown(skill),
             current_level=ProficiencyLevel.advanced,
             required_level=ProficiencyLevel.intermediate,
             priority=5,
@@ -94,7 +116,7 @@ def analyze_skill_gaps(
         if demand == "high":
             priority = _priority_from_demand(demand, is_required=False)
             gaps.append(SkillGap(
-                skill=skill,
+                skill=shown(skill),
                 required_level=ProficiencyLevel.intermediate,
                 priority=priority,
                 market_demand=demand,
@@ -108,7 +130,7 @@ def analyze_skill_gaps(
         demand = _estimate_market_demand(skill, market_skills)
         if demand in ("low", "medium"):
             gaps.append(SkillGap(
-                skill=skill,
+                skill=shown(skill),
                 current_level=ProficiencyLevel.beginner,
                 required_level=ProficiencyLevel.intermediate,
                 priority=5,

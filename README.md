@@ -38,11 +38,11 @@
 
 | Home | Job Matching |
 |---|---|
-| ![Home](docs/screenshots/home.svg) | ![Job Matching](docs/screenshots/jobs.svg) |
+| ![Home](docs/screenshots/home.png) | ![Job Matching](docs/screenshots/jobs.png) |
 
 | Career Plan | Settings (Bring Your Own Key) |
 |---|---|
-| ![Career Plan](docs/screenshots/career-plan.svg) | ![Settings](docs/screenshots/settings.svg) |
+| ![Career Plan](docs/screenshots/career-plan.png) | ![Settings](docs/screenshots/settings.png) |
 
 ---
 

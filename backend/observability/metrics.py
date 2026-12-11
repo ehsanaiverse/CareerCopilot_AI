@@ -127,3 +127,22 @@ def timed(metric_name: str | None = None):
         return sync_wrapper
 
     return decorator
+
+
+def record_llm_call(
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    latency_ms: float,
+    cost_usd: float = 0.0,
+    *,
+    success: bool = True,
+) -> None:
+    """Record one LLM call (success or failure) into the global metrics store."""
+    metrics.inc("total_llm_calls")
+    if success:
+        metrics.inc("total_tokens", prompt_tokens + completion_tokens)
+        metrics.inc("total_cost_usd", cost_usd)
+    else:
+        metrics.inc("llm_call_failures")
+    metrics.observe("llm_latency_ms", latency_ms)

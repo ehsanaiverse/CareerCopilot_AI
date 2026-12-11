@@ -9,9 +9,11 @@ from collections import defaultdict
 from typing import Any, Callable
 
 from fastapi import HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 from backend.core.config import get_settings
+from backend.observability.metrics import metrics
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -31,17 +33,21 @@ class InMemoryRateLimiter:
     def is_allowed(self, key: str) -> bool:
         now = time.time()
         cutoff = now - self.window
-        hits = self._hits[key]
-        self._hits[key] = [t for t in hits if t > cutoff]
-        if len(self._hits[key]) >= self.max_requests:
+        hits = [t for t in self._hits.get(key, []) if t > cutoff]
+        if len(hits) >= self.max_requests:
+            if hits:
+                self._hits[key] = hits
+            else:
+                self._hits.pop(key, None)  # evict empty keys
             return False
-        self._hits[key].append(now)
+        hits.append(now)
+        self._hits[key] = hits
         return True
 
     def remaining(self, key: str) -> int:
         now = time.time()
         cutoff = now - self.window
-        hits = [t for t in self._hits[key] if t > cutoff]
+        hits = [t for t in self._hits.get(key, []) if t > cutoff]
         return max(0, self.max_requests - len(hits))
 
     def reset(self, key: str) -> None:
@@ -79,11 +85,15 @@ class RedisRateLimiter:
         now = time.time()
         pipe = self._client.pipeline()  # type: ignore[union-attr]
         pipe.zremrangebyscore(key, 0, now - self.window)
-        pipe.zadd(key, {str(now): now})
         pipe.zcard(key)
-        pipe.expire(key, self.window)
         results = pipe.execute()
-        return results[2] <= self.max_requests
+        if results[1] >= self.max_requests:
+            return False  # rejected requests are not added to the window
+        pipe = self._client.pipeline()  # type: ignore[union-attr]
+        pipe.zadd(key, {str(now): now})
+        pipe.expire(key, self.window)
+        pipe.execute()
+        return True
 
     def remaining(self, key: str) -> int:
         if not self._available:
@@ -116,26 +126,31 @@ class RateLimiter:
         self._redis = RedisRateLimiter(redis_url, self.max_requests, self.window) if redis_url else None
 
     def _make_key(self, request: Request, user_id: str | None = None) -> str:
-        ip = request.client.host if request.client else "unknown"
+        fwd = request.headers.get("x-forwarded-for", "")
+        ip = fwd.split(",")[0].strip() if fwd.strip() else (request.client.host if request.client else "unknown")
         if user_id:
             return f"rl:{user_id}:{request.url.path}"
         return f"rl:{ip}:{request.url.path}"
 
-    def check(self, request: Request, user_id: str | None = None) -> None:
+    def is_allowed(self, request: Request, user_id: str | None = None) -> bool:
         key = self._make_key(request, user_id)
-        allowed = False
         if self._redis and self._redis._available:
-            allowed = self._redis.is_allowed(key)
-            remaining = self._redis.remaining(key)
-        else:
-            allowed = self._mem.is_allowed(key)
-            remaining = self._mem.remaining(key)
+            return self._redis.is_allowed(key)
+        return self._mem.is_allowed(key)
 
-        if not allowed:
+    def rejection_headers(self) -> dict[str, str]:
+        return {
+            "Retry-After": str(self.window),
+            "X-RateLimit-Limit": str(self.max_requests),
+            "X-RateLimit-Remaining": "0",
+        }
+
+    def check(self, request: Request, user_id: str | None = None) -> None:
+        if not self.is_allowed(request, user_id):
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"Rate limit exceeded. Try again in {self.window}s.",
-                headers={"X-RateLimit-Limit": str(self.max_requests), "X-RateLimit-Remaining": "0"},
+                detail="Too many requests",
+                headers=self.rejection_headers(),
             )
 
     def reset(self, request: Request, user_id: str | None = None) -> None:
@@ -158,7 +173,10 @@ async def rate_limit_middleware(request: Request, call_next: Any) -> Response:
     if request.url.path in ("/api/health", "/docs", "/openapi.json", "/redoc"):
         return await call_next(request)
 
-    rate_limiter.check(request)
+    if not rate_limiter.is_allowed(request):
+        return JSONResponse(
+            status_code=429, content={"detail": "Too many requests"}, headers=rate_limiter.rejection_headers()
+        )
     response = await call_next(request)
     key = rate_limiter._make_key(request)
     remaining = rate_limiter._mem.remaining(key)
@@ -176,7 +194,13 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         if request.url.path in self.SKIP_PATHS:
             return await call_next(request)
 
-        rate_limiter.check(request)
+        if not rate_limiter.is_allowed(request):
+            metrics.inc("rate_limit_rejections")
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many requests"},
+                headers=rate_limiter.rejection_headers(),
+            )
         response = await call_next(request)
         key = rate_limiter._make_key(request)
         remaining = rate_limiter._mem.remaining(key)

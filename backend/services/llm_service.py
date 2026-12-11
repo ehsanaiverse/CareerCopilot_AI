@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import time
 from contextvars import ContextVar, Token
 from enum import Enum
@@ -18,6 +19,8 @@ from typing import Any, AsyncIterator, TypeVar
 from pydantic import BaseModel
 
 from backend.core.config import get_settings
+from backend.core.errors import LLMUnavailableError
+from backend.observability.metrics import metrics, record_llm_call
 
 logger = logging.getLogger(__name__)
 
@@ -67,9 +70,9 @@ _COST_TABLE: dict[str, dict[str, float]] = {
     "gemini/gemini-2.5-flash": {"input": 0.15, "output": 0.60},
     "gemini/gemini-2.5-pro": {"input": 1.25, "output": 10.0},
     # Groq
-    "groq/llama-3.3-70b-versatile": {"input": 0.59, "output": 0.79},
-    "groq/llama-3.1-8b-instant": {"input": 0.05, "output": 0.08},
-    "groq/mixtral-8x7b-32768": {"input": 0.24, "output": 0.24},
+    "groq/openai/gpt-oss-20b": {"input": 0.075, "output": 0.30},
+    "groq/openai/gpt-oss-120b": {"input": 0.15, "output": 0.60},
+    "groq/qwen/qwen3.8-27b": {"input": 0.29, "output": 0.59},
     # OpenAI
     "openai/gpt-4o-mini": {"input": 0.15, "output": 0.60},
     "openai/gpt-4o": {"input": 2.50, "output": 10.0},
@@ -122,9 +125,9 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
         "openai/gpt-4.1-nano",
     ],
     "groq": [
-        "groq/llama-3.3-70b-versatile",
-        "groq/mixtral-8x7b-32768",
-        "groq/llama-3.1-8b-instant",
+        "groq/openai/gpt-oss-120b",
+        "groq/qwen/qwen3.8-27b",
+        "groq/openai/gpt-oss-20b",
     ],
     "deepseek": [
         "deepseek/deepseek-reasoner",
@@ -136,6 +139,38 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
         "openai/qwen-turbo",
     ],
 }
+
+
+# ── Error sanitising (never leak keys or raw provider text) ──────────────────
+
+_SECRET_RE = re.compile(r"(gsk_|sk-|AIza)[A-Za-z0-9_\-\*\.]*")
+
+
+def sanitize_error(text: object) -> str:
+    """Mask anything resembling an API key in provider error text."""
+    return _SECRET_RE.sub("***", str(text))
+
+
+def classify_error(exc: BaseException) -> str:
+    """Map a provider exception to a short, key-free reason class."""
+    low = f"{type(exc).__name__} {exc}".lower()
+    if "model_not_found" in low or "does not exist" in low or "not found" in low or "decommissioned" in low or "404" in low:
+        return "model not found"
+    if "invalid api key" in low or "invalid_api_key" in low or "401" in low or "unauthorized" in low or "authentication" in low or "api key" in low or "permission" in low or "403" in low:
+        return "invalid API key"
+    if "rate" in low and "limit" in low or "429" in low or "quota" in low:
+        return "rate limited"
+    if "timeout" in low or "timed out" in low:
+        return "timeout"
+    if "validation" in low or "json" in low:
+        return "invalid model response"
+    if "connect" in low or "unreachable" in low or "503" in low or "502" in low:
+        return "provider unreachable"
+    return "provider error"
+
+
+def _estimate_tokens(text: str) -> int:
+    return max(1, len(text) // 4) if text else 0
 
 
 class ModelRouter:
@@ -159,18 +194,25 @@ class ModelRouter:
             return self._settings.strong_model
         return self._settings.fast_model
 
-    def _fallback_model(self, failed_model: str) -> str:
-        """Return a fallback model, preferring the same provider's models first."""
+    def _fallback_model(self, failed_model: str) -> str | None:
+        """Return a different model (same provider first), or None if there is none."""
         provider, _ = self._split_model(failed_model)
-        candidates = _PROVIDER_MODELS.get(provider, [])
-        for candidate in candidates:
+        for candidate in _PROVIDER_MODELS.get(provider, []):
             if candidate and candidate != failed_model:
                 return candidate
         # Last resort: the other tier's model
         settings = self._settings
-        if failed_model == settings.fast_model:
-            return settings.strong_model
-        return settings.fast_model
+        other = settings.strong_model if failed_model == settings.fast_model else settings.fast_model
+        return other if other and other != failed_model else None
+
+    def _attempts(self, chosen_model: str, explicit: bool) -> list[str]:
+        """Models to try in order. An explicitly requested model is honoured, no silent swap."""
+        attempts = [chosen_model]
+        if not explicit:
+            fb = self._fallback_model(chosen_model)
+            if fb and fb != chosen_model:
+                attempts.append(fb)
+        return attempts
 
     @staticmethod
     def _split_model(model: str) -> tuple[str, str]:
@@ -267,6 +309,7 @@ class ModelRouter:
         """
         settings = self._settings
         chosen_model = self._model_for(category, model)
+        explicit = bool(model or get_request_model())
         temp = temperature if temperature is not None else settings.llm_temperature
         tokens = max_tokens or settings.llm_max_tokens
 
@@ -274,10 +317,13 @@ class ModelRouter:
             key = self._cache_key(chosen_model, messages, temp)
             if key in self._cache:
                 logger.debug("Cache hit for %s", key[:12])
+                metrics.inc("cache_hits")
                 return self._cache[key]
+            metrics.inc("cache_misses")
 
-        # Try primary model, then fallback
-        for attempt_model in (chosen_model, self._fallback_model(chosen_model)):
+        # Try primary model, then (for default models) one different fallback
+        reason = "provider error"
+        for attempt_model in self._attempts(chosen_model, explicit):
             try:
                 result = await self._call_llm(
                     model=attempt_model,
@@ -290,13 +336,15 @@ class ModelRouter:
                     self._cache[self._cache_key(chosen_model, messages, temp)] = result
                 return result
             except Exception as exc:
+                reason = classify_error(exc)
                 logger.warning(
-                    "LLM call failed on %s: %s — trying fallback",
+                    "LLM call failed on %s (%s): %s",
                     attempt_model,
-                    exc,
+                    reason,
+                    sanitize_error(exc)[:300],
                 )
 
-        raise RuntimeError("All LLM models failed")
+        raise LLMUnavailableError(f"{reason} (model {chosen_model})")
 
     async def _call_llm(
         self,
@@ -324,7 +372,11 @@ class ModelRouter:
             chat.base_url = api_base
 
         t0 = time.monotonic()
-        response = await chat.ainvoke(messages)
+        try:
+            response = await chat.ainvoke(messages)
+        except Exception:
+            record_llm_call(model, 0, 0, (time.monotonic() - t0) * 1000, 0.0, success=False)
+            raise
         elapsed = time.monotonic() - t0
 
         content = ""
@@ -340,8 +392,12 @@ class ModelRouter:
         meta = getattr(response, "usage_metadata", None) or {}
         prompt_tokens = meta.get("input_tokens", 0) or 0
         completion_tokens = meta.get("output_tokens", 0) or 0
+        if not prompt_tokens and not completion_tokens:
+            prompt_tokens = _estimate_tokens(" ".join(str(m.get("content", "")) for m in messages))
+            completion_tokens = _estimate_tokens(content)
         total_tokens = prompt_tokens + completion_tokens
         cost = self._estimate_cost(model, prompt_tokens, completion_tokens)
+        record_llm_call(model, prompt_tokens, completion_tokens, elapsed * 1000, cost, success=True)
 
         self._usage_log.append(
             {
@@ -455,9 +511,13 @@ class ModelRouter:
         max_tokens: int | None = None,
         api_key: str | None = None,
     ) -> AsyncIterator[str]:
-        """Yield text chunks from a streaming LangChain chat completion."""
+        """Yield text chunks from a streaming LangChain chat completion.
+
+        Raises LLMUnavailableError if every model fails before any output.
+        """
         settings = self._settings
-        chosen_model = model or settings.fast_model
+        explicit = bool(model or get_request_model())
+        chosen_model = model or get_request_model() or settings.fast_model
         temp = temperature if temperature is not None else settings.llm_temperature
         tokens = max_tokens or settings.llm_max_tokens
 
@@ -467,39 +527,42 @@ class ModelRouter:
         ]
 
         effective_key = api_key or get_request_api_key() or ""
+        reason = "provider error"
 
-        try:
-            chat = self._build_chat_model(
-                chosen_model,
-                temperature=temp,
-                max_tokens=tokens,
-                api_key=effective_key,
-            )
-            async for chunk in chat.astream(messages):
-                text = getattr(chunk, "content", "") or ""
-                if isinstance(text, list):
-                    text = "".join(str(p.get("text", "")) for p in text if isinstance(p, dict))
-                if text:
-                    yield text
-        except Exception as exc:
-            logger.warning("Stream failed on %s: %s — trying fallback", chosen_model, exc)
-            fallback = self._fallback_model(chosen_model)
+        for attempt_model in self._attempts(chosen_model, explicit):
+            t0 = time.monotonic()
+            out_chars = 0
             try:
-                fb_chat = self._build_chat_model(
-                    fallback,
+                chat = self._build_chat_model(
+                    attempt_model,
                     temperature=temp,
                     max_tokens=tokens,
                     api_key=effective_key,
                 )
-                async for chunk in fb_chat.astream(messages):
+                async for chunk in chat.astream(messages):
                     text = getattr(chunk, "content", "") or ""
                     if isinstance(text, list):
                         text = "".join(str(p.get("text", "")) for p in text if isinstance(p, dict))
                     if text:
+                        out_chars += len(text)
                         yield text
-            except Exception as exc2:
-                logger.error("All streaming models failed: %s", exc2)
-                yield "I'm sorry, I encountered an error. Please try again."
+                p_tok = _estimate_tokens(system + prompt)
+                c_tok = max(1, out_chars // 4) if out_chars else 0
+                record_llm_call(
+                    attempt_model, p_tok, c_tok, (time.monotonic() - t0) * 1000,
+                    self._estimate_cost(attempt_model, p_tok, c_tok), success=True,
+                )
+                return
+            except Exception as exc:
+                record_llm_call(attempt_model, 0, 0, (time.monotonic() - t0) * 1000, 0.0, success=False)
+                reason = classify_error(exc)
+                logger.warning(
+                    "Stream failed on %s (%s): %s", attempt_model, reason, sanitize_error(exc)[:300]
+                )
+                if out_chars:
+                    return  # partial output already sent; cannot switch models mid-stream
+
+        raise LLMUnavailableError(f"{reason} (model {chosen_model})")
 
 
 # ── LLMService alias for backward compatibility ─────────────────────────────

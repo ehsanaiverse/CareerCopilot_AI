@@ -9,9 +9,12 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from backend.core.errors import LLMUnavailableError
+from backend.core.ids import parse_uuid
 from backend.core.schemas import UserProfile
 from backend.core.store import _career_plans, get_resume, get_generic, list_generic, store_generic
 from backend.graphs.orchestrator import run_career_pipeline
+from backend.services.llm_service import sanitize_error
 from backend.security.auth import get_current_user
 
 logger = logging.getLogger(__name__)
@@ -32,7 +35,7 @@ async def generate_plan(body: _PlanBody, user: UserProfile = Depends(get_current
     if not target:
         raise HTTPException(status_code=400, detail="Provide a target_role or career_field")
 
-    resume_id = uuid.UUID(body.resume_id) if body.resume_id else None
+    resume_id = parse_uuid(body.resume_id, "resume_id") if body.resume_id else None
     resume_profile = None
     if resume_id:
         resume = get_resume(resume_id)
@@ -40,15 +43,18 @@ async def generate_plan(body: _PlanBody, user: UserProfile = Depends(get_current
             resume_profile = resume.parsed_profile
 
     try:
-            result = await run_career_pipeline(
+        result = await run_career_pipeline(
             user_id=user.id,
             resume_id=resume_id or uuid.UUID("00000000-0000-0000-0000-000000000000"),
             target_role=target,
             resume_profile=resume_profile or {},
         )
+    except LLMUnavailableError as exc:
+        logger.warning("Career pipeline LLM unavailable: %s", exc)
+        raise HTTPException(status_code=502, detail=f"LLM unavailable: {exc}") from exc
     except Exception as exc:
-        logger.error("Career pipeline failed: %s", exc)
-        raise HTTPException(status_code=500, detail=f"Career plan generation failed: {exc}") from exc
+        logger.error("Career pipeline failed: %s", sanitize_error(exc)[:300])
+        raise HTTPException(status_code=500, detail="Career plan generation failed") from exc
 
     plan = result.get("plan", {})
     plan_id = str(uuid.uuid4())

@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: careercopilot-ai
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: CC_ENVIRONMENT
+        value: production
+      - key: CC_DEBUG
+        value: "false"

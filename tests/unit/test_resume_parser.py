@@ -91,7 +91,9 @@ class TestCleanText:
 
 class TestNormalizeSkill:
     def test_known_alias(self):
-        assert _normalize_skill("ReactJS") == "reactjs"
+        # Aliases map to the canonical name so "ReactJS" matches a job asking for "React".
+        assert _normalize_skill("ReactJS") == "react"
+        assert _normalize_skill("React.js") == "react"
         assert _normalize_skill("  Python  ") == "python"
 
     def test_lowercased(self):

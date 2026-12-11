@@ -157,7 +157,10 @@ _SKILL_ALIASES_MAP = _SKILL_ALIASES
 
 def _clean_text(text: str) -> str:
     """Remove excessive whitespace, normalize unicode, fix encoding."""
-    text = unicodedata.normalize("NFKD", text)
+    # NFKC keeps accented letters composed (NFKD would split "\u00e9" into e + accent).
+    text = unicodedata.normalize("NFKC", text)
+    # Drop zero-width / invisible characters and soft hyphens.
+    text = re.sub(r"[\u200b-\u200f\u2060\ufeff\u00ad]", "", text)
     text = text.encode("utf-8", errors="replace").decode("utf-8")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)

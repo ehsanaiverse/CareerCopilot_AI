@@ -161,8 +161,10 @@ def _format_score(resume_profile: ResumeProfile, resume_text: str) -> float:
 
 def _extract_required_years(job_description: str) -> float:
     patterns = [
+        # Range first ("3 to 7", "3-7", "3\u20137"), otherwise the single-year pattern
+        # would match only the trailing "7 years".
+        re.compile(r"(\d+)\s*(?:to|-|\u2013|\u2014)\s*(\d+)\s*\+?\s*years?\s*(?:of\s+)?(?:experience|exp)", re.I),
         re.compile(r"(\d+)\+?\s*years?\s*(?:of\s+)?(?:experience|exp)", re.I),
-        re.compile(r"(\d+)\s*to\s*(\d+)\s*years?\s*(?:of\s+)?(?:experience|exp)", re.I),
     ]
     for pat in patterns:
         m = pat.search(job_description)

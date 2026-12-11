@@ -24,7 +24,6 @@ _PARTIAL_PAIRS: list[tuple[str, str]] = [
     ("sql", "postgresql"),
     ("sql", "mysql"),
     ("aws", "cloud"),
-    ("docker", "kubernetes"),
     ("machine learning", "deep learning"),
     ("git", "ci/cd"),
 ]

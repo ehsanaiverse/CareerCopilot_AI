@@ -242,6 +242,14 @@ class TestExtractRequiredYears:
         years = _extract_required_years("3 to 7 years of experience")
         assert years == 5.0
 
+    @pytest.mark.parametrize("text", [
+        "3-7 years of experience",
+        "3\u20137 years of experience",
+        "3 to 7 years of experience",
+    ])
+    def test_range_formats_average_to_five(self, text):
+        assert _extract_required_years(text) == 5.0
+
     def test_default(self):
         assert _extract_required_years("No specific requirement") == 3.0
 

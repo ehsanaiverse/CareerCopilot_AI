@@ -92,13 +92,13 @@ def match_skills(resume_skills: list[str], job_skills: list[str]) -> SkillMatchR
     resume_only = list(resume_set - job_set)
 
     total_job = len(job_set)
-    overlap = (len(exact) + len(partial)) / total_job if total_job > 0 else 1.0
+    overlap = len(exact) / total_job if total_job > 0 else 1.0
 
     return SkillMatchResult(
         exact_matches=sorted(exact),
         partial_matches=sorted(partial),
         resume_only=sorted(resume_only),
-        job_only=sorted(remaining_missing),
+        job_only=sorted(missing),
         overlap_percentage=round(overlap * 100, 1),
         total_resume=len(resume_set),
         total_job=total_job,

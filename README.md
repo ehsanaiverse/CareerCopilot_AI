@@ -1,5 +1,6 @@
 <div align="center">
 
+<a href="https://github.com/ehsanaiverse/CareerCopilot_AI/actions/workflows/ci.yml"><img src="https://github.com/ehsanaiverse/CareerCopilot_AI/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
 <img src="https://img.shields.io/badge/Status-Active-brightgreen?style=for-the-badge&logo=amazonwebservices" alt="Active"/>
 <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python"/>
 <img src="https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white" alt="FastAPI"/>
@@ -23,9 +24,10 @@
 
 *Stop applying blindly. Start landing interviews.*
 
+**🚀 Live Demo: [careercopilot-ai-1kc3.onrender.com](https://careercopilot-ai-1kc3.onrender.com)** — free-tier hosting, so the first load after idle may take ~50 seconds to wake up. Bring your own API key in Settings to use the AI features.
+
 <br/>
 
-[![Live Demo](https://img.shields.io/badge/Live%20Demo-193.122.82.94-6366F1?style=for-the-badge)](http://193.122.82.94:8000/)
 
 </div>
 
@@ -226,7 +228,7 @@ CareerCopilot_AI/
 ### Option 1 — Docker (Recommended)
 
 ```bash
-git clone https://github.com/Dev-with-Mouzan/CareerCopilot_AI.git
+git clone https://github.com/ehsanaiverse/CareerCopilot_AI.git
 cd CareerCopilot_AI
 docker build -t career-copilot .
 docker run -d -p 8000:8000 --name career-copilot -v $(pwd)/data:/app/data career-copilot
@@ -237,7 +239,7 @@ Open `http://localhost:8000` — configure your API key and model in Settings.
 ### Option 2 — Local Development
 
 ```bash
-git clone https://github.com/Dev-with-Mouzan/CareerCopilot_AI.git
+git clone https://github.com/ehsanaiverse/CareerCopilot_AI.git
 cd CareerCopilot_AI
 pip install -r requirements.txt
 uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
@@ -280,7 +282,6 @@ All endpoints are prefixed with `/api`. The optional per-user API key and model 
 |---|---|---|
 | **Full Stack** | Ubuntu 22.04 VPS | Docker container running FastAPI + static frontend |
 
-**Live Application: [http://193.122.82.94:8000/](http://193.122.82.94:8000/)**
 
 ### Deploy on Ubuntu VPS
 
@@ -292,7 +293,7 @@ sudo usermod -aG docker ubuntu
 newgrp docker
 
 # 2. Clone and build
-git clone https://github.com/Dev-with-Mouzan/CareerCopilot_AI.git
+git clone https://github.com/ehsanaiverse/CareerCopilot_AI.git
 cd CareerCopilot_AI
 docker build -t career-copilot .
 
@@ -336,10 +337,11 @@ Contributions are welcome! Please open an issue first to discuss what you'd like
 
 <div align="center">
 
-Built by **Mouzan Raza**
+Built by **Ehsan Ullah** and **Mouzan Raza**
+
+Originally co-built during a remote hackathon and continued as an open project. Ehsan: [@ehsanaiverse](https://github.com/ehsanaiverse) · Mouzan: [@Dev-with-Mouzan](https://github.com/Dev-with-Mouzan)
 
 *If CareerCopilot helped you land a role, consider giving this repo a star — it means the world!*
 
-[![Live Demo](https://img.shields.io/badge/Try%20It%20Now-193.122.82.94-6366F1?style=for-the-badge)](http://193.122.82.94:8000/)
 
 </div>

@@ -2,7 +2,10 @@
 name = "career_copilot_ai"
 version = "0.2.0"
 description = "CareerCopilot AI — LangGraph-powered career assistant"
-authors = [{ name = "Mouzan Raza", email = "mouzan.ai.dev@gmail.com" }]
+authors = [
+    { name = "Ehsan Ullah", email = "ihsan42180@gmail.com" },
+    { name = "Mouzan Raza", email = "mouzan.ai.dev@gmail.com" },
+]
 requires-python = ">=3.10,<3.14"
 dependencies = []   # All dependencies are managed in requirements.txt
 

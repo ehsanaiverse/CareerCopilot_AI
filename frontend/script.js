@@ -171,6 +171,7 @@ function navigateTo(section) {
     if (target) target.classList.add('active');
     const navLink = document.querySelector(`.nav-link[data-section="${section}"]`);
     if (navLink) navLink.classList.add('active');
+    if (section === 'cover-letter') loadCLHistory();
     window.scrollTo({ top: 0, behavior: 'smooth' });
     const navCenter = document.querySelector('.nav-center');
     if (navCenter) navCenter.classList.remove('open');
@@ -227,7 +228,11 @@ function initSettings() {
     if (savedProvider) document.getElementById('settings-provider').value = savedProvider;
     const savedApiKey = localStorage.getItem('aiApiKey');
     if (savedApiKey) document.getElementById('settings-api-key').value = savedApiKey;
-    const savedModel = localStorage.getItem('aiModel');
+    let savedModel = localStorage.getItem('aiModel');
+    if (savedModel && /^groq\/(llama|mixtral)/.test(savedModel)) {
+        savedModel = 'groq/openai/gpt-oss-20b';
+        localStorage.setItem('aiModel', savedModel);
+    }
     const modelSelect = document.getElementById('settings-model');
     if (savedModel) {
         const isKnown = Array.from(modelSelect.options).some(o => o.value === savedModel);
@@ -245,14 +250,31 @@ function initSettings() {
         const models = {
             gemini: [['gemini/gemini-2.5-flash', 'Gemini 2.5 Flash'], ['gemini/gemini-2.5-flash-lite', 'Gemini 2.5 Flash Lite']],
             openai: [['openai/gpt-4o-mini', 'GPT-4o Mini'], ['openai/gpt-4o', 'GPT-4o']],
-            groq: [['groq/llama-3.3-70b-versatile', 'Llama 3.3 70B']],
+            groq: [['groq/openai/gpt-oss-20b', 'GPT-OSS 20B (fast)'], ['groq/openai/gpt-oss-120b', 'GPT-OSS 120B']],
             deepseek: [['deepseek/deepseek-chat', 'DeepSeek V3']],
             qwen: [['qwen/qwen-turbo', 'Qwen Turbo']],
         };
         const modelSelect = document.getElementById('settings-model');
         modelSelect.innerHTML = (models[e.target.value] || []).map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('') + '<option value="__custom__">Custom (type exact model name)</option>';
         document.getElementById('settings-custom-model-group').classList.add('hidden');
+        updateKeyHint();
     });
+
+    // API key prefix hint (non-blocking)
+    function updateKeyHint() {
+        const hint = document.getElementById('settings-key-hint');
+        if (!hint) return;
+        const provider = document.getElementById('settings-provider').value;
+        const key = document.getElementById('settings-api-key').value.trim();
+        const rules = {
+            groq: ['gsk_', 'Groq'], gemini: ['AIza', 'Gemini'],
+            openai: ['sk-', 'OpenAI'], deepseek: ['sk-', 'DeepSeek'], qwen: ['sk-', 'Qwen'],
+        };
+        const rule = rules[provider];
+        hint.textContent = (rule && key && !key.startsWith(rule[0])) ? `This key does not look like a ${rule[1]} key` : '';
+    }
+    document.getElementById('settings-api-key').addEventListener('input', updateKeyHint);
+    updateKeyHint();
 
     // Custom model toggle
     document.getElementById('settings-model').addEventListener('change', syncCustomModelInput);
@@ -1170,6 +1192,10 @@ function copyCoverLetter() {
 
 function renderCLHistory() {
     const list = document.getElementById('cl-history-list');
+    if (!clHistory.length) {
+        list.innerHTML = '<div class="empty-state" style="text-align:center;padding:24px;color:var(--text-muted)"><i class="fas fa-pen-fancy" style="font-size:1.8rem;margin-bottom:8px;display:block"></i>No cover letters yet — generate one and it will appear here.</div>';
+        return;
+    }
     list.innerHTML = clHistory.map((item, i) => `
         <div class="cl-history-card glass-card" onclick="showCLHistory(${i})">
             <div class="cl-history-icon"><i class="fas fa-pen-fancy"></i></div>
@@ -1180,6 +1206,29 @@ function renderCLHistory() {
             <i class="fas fa-chevron-right cl-history-arrow"></i>
         </div>
     `).join('');
+}
+
+async function loadCLHistory() {
+    try {
+        const data = await apiFetch(`${API_BASE}/cover-letters`).then(r => r.json());
+        const seen = new Set(clHistory.map(c => (c.content || '').trim()));
+        const fetched = [];
+        (data.cover_letters || []).forEach(c => {
+            const content = c.content || '';
+            if (!content.trim() || seen.has(content.trim())) return;
+            seen.add(content.trim());
+            const d = c.created_at ? new Date(c.created_at) : new Date();
+            fetched.push({
+                company: c.company_name || '',
+                role: c.job_title || '',
+                tone: c.tone || '',
+                content,
+                date: isNaN(d.getTime()) ? new Date() : d,
+            });
+        });
+        clHistory = clHistory.concat(fetched).sort((a, b) => b.date - a.date);
+    } catch (e) { /* apiFetch already notified; keep current list */ }
+    renderCLHistory();
 }
 
 function showCLHistory(index) {
@@ -1587,33 +1636,41 @@ async function sendMessage() {
     input.value = '';
     input.style.height = 'auto';
 
-    const meta = document.getElementById('chat-meta');
-    meta.innerHTML = '<div class="typing-indicator"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div>';
+    const typingEl = document.createElement('div');
+    typingEl.className = 'chat-msg assistant';
+    typingEl.innerHTML = `
+        <div class="chat-msg-avatar ai"><i class="fas fa-robot"></i></div>
+        <div class="chat-msg-bubble"><div class="typing-indicator"><div class="dot"></div><div class="dot"></div><div class="dot"></div></div></div>
+    `;
+    messagesDiv.appendChild(typingEl);
+    messagesDiv.scrollTop = messagesDiv.scrollHeight;
 
+    let replyHtml;
     try {
         const data = await apiFetch(`${API_BASE}/chat`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ message: msg }),
         }).then(r => r.json());
-        meta.innerHTML = '';
         const reply = data.reply || data.response || data.message || 'I could not process that request.';
-        messagesDiv.innerHTML += `
+        replyHtml = `
             <div class="chat-msg assistant">
                 <div class="chat-msg-avatar ai"><i class="fas fa-robot"></i></div>
                 <div class="chat-msg-bubble">${esc(reply)}</div>
             </div>
         `;
-        messagesDiv.scrollTop = messagesDiv.scrollHeight;
     } catch (err) {
-        meta.innerHTML = '';
-        messagesDiv.innerHTML += `
+        replyHtml = `
             <div class="chat-msg assistant">
                 <div class="chat-msg-avatar ai"><i class="fas fa-robot"></i></div>
                 <div class="chat-msg-bubble" style="color:#ef4444">Error: ${esc(err.message || 'Connection failed. Please try again.')}</div>
             </div>
         `;
+    } finally {
+        typingEl.remove();
     }
+    messagesDiv.innerHTML += replyHtml;
+    messagesDiv.scrollTop = messagesDiv.scrollHeight;
 }
 
 // ── FAQ ─────────────────────────────────────────────────────────────────────

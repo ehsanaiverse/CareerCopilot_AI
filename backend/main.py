@@ -145,6 +145,14 @@ def create_app() -> FastAPI:
     from fastapi.responses import FileResponse
     _frontend_dir = os.path.join(os.path.dirname(__file__), "..", "frontend")
 
+    @app.get("/favicon.ico", include_in_schema=False)
+    async def favicon_ico():
+        # Browsers request /favicon.ico by default; serve the PNG instead of index.html.
+        png = os.path.join(_frontend_dir, "favicon-32.png")
+        if os.path.isfile(png):
+            return FileResponse(png, media_type="image/png")
+        return JSONResponse(status_code=404, content={"detail": "Not found"})
+
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_frontend(full_path: str):
         # Serve actual frontend files (CSS, JS, images, etc.)

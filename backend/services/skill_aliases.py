@@ -85,5 +85,5 @@ SKILL_ALIASES: dict[str, str] = {
 def normalize_skill(raw: str) -> str:
     """Normalize a skill string: lowercase, strip non-alnum, resolve alias."""
     s = raw.strip().lower()
-    s = re.sub(r"[^a-z0-9+#\-. ]", "", s)
+    s = re.sub(r"[^a-z0-9+#\-./ ]", "", s)
     return SKILL_ALIASES.get(s, s)

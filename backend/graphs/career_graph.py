@@ -21,7 +21,7 @@ from backend.core.store import _job_matches, list_generic
 from backend.core.state import CareerState
 from backend.services.llm_service import ModelRouter, TaskCategory, sanitize_error
 from backend.services.market_analyzer import analyze_market
-from backend.services.skill_gap_engine import analyze_skill_gaps
+from backend.services.skill_gap_engine import analyze_skill_gaps, readable_skill
 
 logger = logging.getLogger(__name__)
 
@@ -332,16 +332,16 @@ async def _llm_role_skills(target_role: str) -> list[str]:
                 "role": "user",
                 "content": (
                     f"List the 12 most important technical and professional skills required for a "
-                    f"{target_role}. Return ONLY a JSON array of short skill names, no prose."
+                    f"{target_role}. Return ONLY a JSON array of short skill names with normal spacing, no prose."
                 ),
             }],
             category=TaskCategory.EXTRACTION,
-            max_tokens=400,
+            max_tokens=800,
         )
         text = str(raw)
         start, end = text.find("["), text.rfind("]")
         data = json.loads(text[start : end + 1]) if start >= 0 and end > start else []
-        return [str(x).strip() for x in data if isinstance(x, (str, int)) and str(x).strip()][:15]
+        return [readable_skill(x) for x in data if isinstance(x, (str, int)) and str(x).strip()][:15]
     except Exception as exc:
         logger.warning("Role-skill LLM lookup failed: %s", sanitize_error(exc)[:200])
         return []

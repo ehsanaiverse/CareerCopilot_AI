@@ -853,20 +853,32 @@ async function exportPlan() {
     try {
         // apiFetch adds X-API-Key / X-Model and toasts non-2xx errors; we read the body as a blob.
         const res = await apiFetch(`${API_BASE}/career/plan/${encodeURIComponent(careerPlan.plan_id)}/pdf`);
+        // Body is read exactly once, here (apiFetch only reads it on error responses).
+        const type = res.headers.get('Content-Type') || '';
+        if (!res.ok || !type.includes('application/pdf')) {
+            showToast('PDF export failed', 'error');
+            return;
+        }
         const blob = await res.blob();
+        if (!blob || blob.size === 0) {
+            showToast('PDF export failed', 'error');
+            return;
+        }
         const slug = String(careerPlan.target_role || 'plan').toLowerCase()
             .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'plan';
-        const url = URL.createObjectURL(blob);
+        const url = URL.createObjectURL(new Blob([blob], { type: 'application/pdf' }));
         const a = document.createElement('a');
         a.href = url;
         a.download = `career-plan-${slug}.pdf`;
+        a.style.display = 'none';
         document.body.appendChild(a);
         a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        // Revoke/remove only after the browser has started the download.
+        setTimeout(() => { a.remove(); URL.revokeObjectURL(url); }, 10000);
         showToast('PDF downloaded', 'success');
     } catch (err) {
-        notifyError(err, 'Could not export the PDF');
+        if (err && err.toasted) return;
+        notifyError(err, 'PDF export failed');
     }
 }
 

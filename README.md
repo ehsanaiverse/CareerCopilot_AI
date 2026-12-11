@@ -80,7 +80,7 @@ Users bring their own API key (Gemini, OpenAI, Groq, DeepSeek, or Qwen) via the 
 - **Aesthetics**: Glassmorphism, micro-animations, backdrop filters, particle effects
 
 ### DevOps & Infrastructure
-- **Hosting**: Ubuntu 22.04 VPS — Docker container
+- **Hosting**: Render — Docker container, auto-deploy from `main` after CI passes
 - **Containerization**: [Docker](https://www.docker.com/) — multi-stage build, non-root user
 - **Dependency Management**: pip + uv
 
@@ -280,10 +280,14 @@ All endpoints are prefixed with `/api`. The optional per-user API key and model 
 
 | Layer | Platform | Purpose |
 |---|---|---|
-| **Full Stack** | Ubuntu 22.04 VPS | Docker container running FastAPI + static frontend |
+| **Full Stack** | Render | Docker container running FastAPI + static frontend, auto-deployed from `main` after CI passes |
 
 
-### Deploy on Ubuntu VPS
+### Deploy on Render
+
+The live demo runs on Render using the included `render.yaml` Blueprint (Docker runtime, health check at `/api/health`). Pushes to `main` deploy automatically after the GitHub Actions CI checks pass.
+
+### Alternative: Deploy on Ubuntu VPS
 
 ```bash
 # 1. Install Docker on Ubuntu 22.04 / 24.04
@@ -318,7 +322,7 @@ docker run -d -p 8000:8000 --name career-copilot \
 - [x] Cover letter generation with tone selection
 - [x] Conversational AI chat assistant
 - [x] User-configurable model and API key (bring your own key)
-- [x] Docker deployment on Ubuntu VPS
+- [x] Docker deployment on Render with CI-gated auto-deploy
 - [x] Multi-language resume support
 
 ---

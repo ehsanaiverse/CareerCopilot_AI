@@ -91,7 +91,7 @@ class TestCleanText:
 
 class TestNormalizeSkill:
     def test_known_alias(self):
-        assert _normalize_skill("ReactJS") == "reactjs"
+        assert _normalize_skill("ReactJS") == "react"
         assert _normalize_skill("  Python  ") == "python"
 
     def test_lowercased(self):

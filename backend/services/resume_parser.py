@@ -158,6 +158,7 @@ _SKILL_ALIASES_MAP = _SKILL_ALIASES
 def _clean_text(text: str) -> str:
     """Remove excessive whitespace, normalize unicode, fix encoding."""
     text = unicodedata.normalize("NFKD", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
     text = text.encode("utf-8", errors="replace").decode("utf-8")
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 
+from backend.core.errors import llm_error_detail
 from backend.core.ids import parse_uuid
 from backend.core.schemas import UserProfile
 from backend.core.store import (
@@ -135,13 +136,15 @@ async def tailor_resume(
         )
     except Exception as exc:
         logger.error("Resume optimisation failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=502, detail="Resume optimisation failed. Please try again.") from exc
+        raise HTTPException(status_code=502, detail=llm_error_detail(exc)) from exc
 
     optimized = result.get("optimized") or {}
     if not optimized:
+        # The graph stores a key-free reason (e.g. "LLM unavailable: model not found ...").
+        reason = result.get("error") if result.get("error_kind") == "llm" else None
         raise HTTPException(
             status_code=502,
-            detail="The AI service is unavailable. Please try again.",
+            detail=reason or "The AI service is unavailable. Please try again.",
         )
 
     optimized_id = str(uuid.uuid4())

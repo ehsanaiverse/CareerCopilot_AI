@@ -151,13 +151,30 @@ def sanitize_error(text: object) -> str:
     return _SECRET_RE.sub("***", str(text))
 
 
+_AUTH_REASON = "invalid API key — check that the key in Settings belongs to the selected provider"
+
+
 def classify_error(exc: BaseException) -> str:
     """Map a provider exception to a short, key-free reason class."""
     low = f"{type(exc).__name__} {exc}".lower()
-    if "model_not_found" in low or "does not exist" in low or "not found" in low or "decommissioned" in low or "404" in low:
+    auth_hit = (
+        "error code: 401" in low or "error code: 403" in low or "invalid_api_key" in low
+        or "invalid api key" in low or "unauthorized" in low or "authentication" in low
+        or "status_code=401" in low or "status code: 401" in low
+    )
+    model_hit = (
+        "error code: 404" in low or "model_not_found" in low or "does not exist" in low
+        or "decommissioned" in low or "model not found" in low or "status_code=404" in low
+        or "status code: 404" in low
+    )
+    if auth_hit and not ("error code: 404" in low or "model_not_found" in low):
+        return _AUTH_REASON
+    if model_hit:
         return "model not found"
-    if "invalid api key" in low or "invalid_api_key" in low or "401" in low or "unauthorized" in low or "authentication" in low or "api key" in low or "permission" in low or "403" in low:
-        return "invalid API key"
+    if "not found" in low or " 404" in low:
+        return "model not found"
+    if " 401" in low or " 403" in low:
+        return _AUTH_REASON
     if "rate" in low and "limit" in low or "429" in low or "quota" in low:
         return "rate limited"
     if "timeout" in low or "timed out" in low:

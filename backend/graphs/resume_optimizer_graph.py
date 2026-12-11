@@ -98,7 +98,9 @@ def _build_resume_optimizer_graph():
             )
         except Exception as exc:
             logger.error("Resume optimisation LLM call failed: %s", type(exc).__name__)
-            return {"error": "LLM unavailable", "error_kind": "llm"}
+            from backend.core.errors import llm_error_detail
+
+            return {"error": llm_error_detail(exc), "error_kind": "llm"}
 
         text = result if isinstance(result, str) else str(result)
         try:

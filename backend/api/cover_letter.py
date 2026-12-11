@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.core.errors import LLMUnavailableError
+from backend.core.errors import LLMUnavailableError, llm_error_detail
 from backend.core.ids import parse_uuid
 from backend.core.schemas import UserProfile
 from backend.core.store import _cover_letters, get_resume, get_generic, list_generic, store_generic
@@ -57,7 +57,7 @@ async def generate_cover_letter(body: _CoverLetterBody, user: UserProfile = Depe
     except (LLMUnavailableError, RuntimeError) as exc:
         logger.error("Cover letter generation failed: %s", type(exc).__name__)
         raise HTTPException(
-            status_code=502, detail="The AI service is unavailable. Please try again."
+            status_code=502, detail=llm_error_detail(exc)
         ) from exc
 
     content = result.get("cover_letter", "")

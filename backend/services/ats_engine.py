@@ -6,7 +6,12 @@ import math
 import re
 from collections import Counter
 
+import numpy as np
+
 from backend.core.schemas import ATSReport, ResumeProfile
+from backend.services.embeddings import TFIDFVectorizer
+from backend.services.resume_parser import find_skills_in_text
+from backend.services.skill_aliases import normalize_skill
 
 # ── Stopwords ─────────────────────────────────────────────────────────────────
 
@@ -53,48 +58,46 @@ def _extract_keywords(text: str, top_n: int = 40) -> list[str]:
 # ── Score Components ──────────────────────────────────────────────────────────
 
 
-def _keyword_score(resume_text: str, job_keywords: list[str]) -> tuple[float, list[str]]:
-    resume_lower = resume_text.lower()
-    present = [kw for kw in job_keywords if kw in resume_lower]
-    missing = [kw for kw in job_keywords if kw not in resume_lower]
+def _contains_term(text_lower: str, term: str) -> bool:
+    """Whole-word / whole-phrase containment (no substring hits inside other words)."""
+    return re.search(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", text_lower) is not None
 
+
+def _keyword_score(resume_text: str, job_keywords: list[str]) -> tuple[float, list[str]]:
     if not job_keywords:
         return 100.0, []
+
+    resume_lower = resume_text.lower()
+    present = [kw for kw in job_keywords if _contains_term(resume_lower, kw)]
+    missing = [kw for kw in job_keywords if kw not in present]
 
     score = (len(present) / len(job_keywords)) * 100
     return round(score, 1), missing
 
 
-def _skill_score(resume_skills: list[str], job_keywords: list[str]) -> tuple[float, list[str]]:
-    resume_set = {s.lower() for s in resume_skills}
-    job_set = {k.lower() for k in job_keywords}
+def _skill_score(resume_skills: list[str], job_skills: list[str]) -> tuple[float, list[str]]:
+    """Compare resume skills against the skills actually named in the job description."""
+    resume_set = {normalize_skill(s) for s in resume_skills if s}
+    job_list = list(dict.fromkeys(normalize_skill(s) for s in job_skills if s))
 
-    # Include aliases
-    _ALIASES: dict[str, set[str]] = {
-        "javascript": {"js"}, "typescript": {"ts"}, "python": {"py"},
-        "react": {"reactjs", "react.js"}, "vue": {"vuejs", "vue.js"},
-        "angular": {"angularjs", "angular.js"}, "node": {"nodejs", "node.js"},
-        "kubernetes": {"k8s"}, "postgresql": {"postgres"},
-        "mongodb": {"mongo"}, "dynamodb": {"dynamo"},
-        "tensorflow": {"tf"}, "pytorch": {"pt"},
-        "scikit-learn": {"sklearn"},
-    }
-
-    for canonical, aliases in _ALIASES.items():
-        if canonical in resume_set:
-            resume_set.update(aliases)
-        for a in aliases:
-            if a in resume_set:
-                resume_set.add(canonical)
-
-    matched = resume_set & job_set
-    missing = list(job_set - resume_set)
-
-    if not job_set:
+    if not job_list:
         return 100.0, []
 
-    score = (len(matched) / len(job_set)) * 100
-    return round(score, 1), missing
+    matched = [s for s in job_list if s in resume_set]
+    missing = [s for s in job_list if s not in resume_set]
+    return round(len(matched) / len(job_list) * 100, 1), missing
+
+
+def _semantic_score(resume_text: str, job_text: str) -> float:
+    """Cosine similarity (0-100) of resume and job text using a fresh TF-IDF fit on just those two."""
+    if not resume_text.strip() or not job_text.strip():
+        return 0.0
+    vec = TFIDFVectorizer(max_features=5000).fit_transform([resume_text, job_text])
+    a, b = vec[0], vec[1]
+    na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+    if na == 0 or nb == 0:
+        return 0.0
+    return round(max(0.0, min(100.0, float(np.dot(a, b) / (na * nb)) * 100)), 1)
 
 
 def _experience_score(resume_profile: ResumeProfile, required_years: float = 3.0) -> float:
@@ -105,22 +108,24 @@ def _experience_score(resume_profile: ResumeProfile, required_years: float = 3.0
     return round(min(ratio * 100, 95.0), 1)
 
 
+_BACHELOR_RE = re.compile(
+    r"(?<![a-z0-9])(?:bachelors?|b\.?\s?s\.?|b\.?\s?a\.?|b\.?\s?tech|b\.?\s?e\.?|b\.?\s?sc\.?)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_MASTER_RE = re.compile(
+    r"(?<![a-z0-9])(?:masters?|m\.?\s?s\.?|m\.?\s?a\.?|m\.?\s?tech|mba|m\.?\s?sc\.?)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_PHD_RE = re.compile(r"(?<![a-z0-9])(?:ph\.?\s?d\.?|doctorate|doctoral)(?![a-z0-9])", re.IGNORECASE)
+
+
 def _education_score(resume_profile: ResumeProfile, required_keywords: list[str] | None = None) -> float:
     if not resume_profile.education:
         return 30.0
 
-    has_bachelor = any(
-        any(kw in edu.degree.lower() for kw in ["bachelor", "b.s.", "b.a.", "b.tech", "bs", "ba"])
-        for edu in resume_profile.education
-    )
-    has_master = any(
-        any(kw in edu.degree.lower() for kw in ["master", "m.s.", "m.a.", "m.tech", "ms", "ma", "mba", "msc"])
-        for edu in resume_profile.education
-    )
-    has_phd = any(
-        any(kw in edu.degree.lower() for kw in ["phd", "ph.d", "doctorate", "doctoral"])
-        for edu in resume_profile.education
-    )
+    has_bachelor = any(_BACHELOR_RE.search(edu.degree or "") for edu in resume_profile.education)
+    has_master = any(_MASTER_RE.search(edu.degree or "") for edu in resume_profile.education)
+    has_phd = any(_PHD_RE.search(edu.degree or "") for edu in resume_profile.education)
 
     if has_phd:
         return 100.0
@@ -216,10 +221,13 @@ def calculate_ats_score(
     No LLM involved — pure regex + TF keyword extraction + schema scoring.
     """
     job_keywords = _extract_keywords(job_description, top_n=40)
-    skill_names = [s.name for s in resume_profile.skills]
+    # Resume skills: parsed profile plus any known skill named in the raw text
+    skill_names = [s.name for s in resume_profile.skills] + find_skills_in_text(resume_text)
+    job_skills = find_skills_in_text(job_description)
 
     kw_score, kw_missing = _keyword_score(resume_text, job_keywords)
-    sk_score, sk_missing = _skill_score(skill_names, job_keywords)
+    sk_score, sk_missing = _skill_score(skill_names, job_skills)
+    sem_score = _semantic_score(resume_text, job_description)
 
     required_years = _extract_required_years(job_description)
     exp_score = _experience_score(resume_profile, required_years)
@@ -232,15 +240,19 @@ def calculate_ats_score(
         "experience": exp_score,
         "education": edu_score,
         "format": fmt_score,
+        "semantic": sem_score,
     }
 
+    # Weights sum to 1.0
     overall = (
-        kw_score * 0.25
+        kw_score * 0.20
         + sk_score * 0.25
+        + sem_score * 0.10
         + exp_score * 0.20
-        + edu_score * 0.15
+        + edu_score * 0.10
         + fmt_score * 0.15
     )
+    overall = max(0.0, min(100.0, overall))
 
     recommendations = _generate_recommendations(kw_missing, sk_missing, scores)
 
@@ -249,7 +261,7 @@ def calculate_ats_score(
         keyword_score=kw_score,
         skill_score=sk_score,
         experience_score=exp_score,
-        semantic_score=kw_score,
+        semantic_score=sem_score,
         education_score=edu_score,
         missing_keywords=kw_missing,
         missing_skills=sk_missing,

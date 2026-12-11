@@ -9,6 +9,8 @@ from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 
+from backend.core.errors import LLMUnavailableError
+from backend.core.ids import parse_uuid
 from backend.core.schemas import UserProfile
 from backend.core.store import (
     _job_matches,
@@ -49,7 +51,7 @@ async def search_jobs(
     If no jobs match the location, a clear message is returned.
     """
     target = (body.target_role or body.keywords or "").strip()
-    resume_id = uuid.UUID(body.resume_id) if body.resume_id else None
+    resume_id = parse_uuid(body.resume_id, "resume_id") if body.resume_id else None
 
     # Load resume profile if resume_id provided for matching
     resume_profile = None
@@ -99,9 +101,13 @@ async def search_jobs(
             resume_profile=resume_profile or {},
             user_location=body.location or "All Countries",
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.error("Job pipeline failed: %s", exc)
-        raise HTTPException(status_code=500, detail=f"Job search failed: {exc}") from exc
+        if isinstance(exc, LLMUnavailableError) or "LLM" in str(exc):
+            raise HTTPException(status_code=502, detail="The AI model service is unavailable. Please try again later.") from exc
+        raise HTTPException(status_code=500, detail="Job search failed. Please try again later.") from exc
 
     matched = result.get("matched_jobs", [])
     pipeline_id = str(uuid.uuid4())
@@ -122,7 +128,7 @@ async def search_jobs(
 
 @router.get("/status/{pipeline_id}")
 async def job_status(pipeline_id: str):
-    data = get_generic(_job_matches, uuid.UUID(pipeline_id)) if _is_valid_uuid(pipeline_id) else None
+    data = get_generic(_job_matches, parse_uuid(pipeline_id, "pipeline_id"))
     if data is None:
         return {"pipeline_id": pipeline_id, "status": "pending", "jobs": []}
     return {"pipeline_id": pipeline_id, "status": "completed", "jobs": data.get("jobs", [])}
@@ -138,17 +144,19 @@ async def list_jobs(user: UserProfile = Depends(get_current_user)):
 
 
 @router.get("/{job_id}")
-async def get_job(job_id: uuid.UUID):
+async def get_job(job_id: str):
+    parse_uuid(job_id, "job_id")
     raise HTTPException(status_code=404, detail="Job not found")
 
 
 @router.post("/{job_id}/analyze")
 async def analyze_job(
-    job_id: uuid.UUID,
+    job_id: str,
     body: _AnalyzeBody = _AnalyzeBody(),
     user: UserProfile = Depends(get_current_user),
 ):
     """Run ATS analysis of the user's resume against a single matched job."""
+    job_id = parse_uuid(job_id, "job_id")
     from backend.graphs.ats_graph import ats_pipeline
 
     # Find the job across stored pipelines for this user
@@ -168,10 +176,7 @@ async def analyze_job(
     # Find resume: prefer explicit resume_id, then fall back to first resume for user
     resume = None
     if body.resume_id:
-        try:
-            resume = get_resume(uuid.UUID(body.resume_id))
-        except (ValueError, TypeError):
-            pass
+        resume = get_resume(parse_uuid(body.resume_id, "resume_id"))
         # Verify ownership
         if resume and resume.user_id != user.id:
             resume = None
@@ -208,9 +213,14 @@ async def analyze_job(
         "job_id": job_id,
         "resume_text": resume.raw_text,
         "job_description": job_desc,
+        "resume_profile": resume.parsed_profile or {},
     }
-    result = await ats_pipeline.ainvoke(state)
+    try:
+        result = await ats_pipeline.ainvoke(state)
+    except LLMUnavailableError as exc:
+        raise HTTPException(status_code=502, detail="The AI model service is unavailable. Please try again later.") from exc
     report = result.get("report", {}) or {}
+    report.setdefault("llm_explanation_available", False)
 
     # Merge into the job's existing match for display
     if "match" not in target_job:
@@ -225,11 +235,3 @@ async def analyze_job(
         "report": report,
         "recommendations": report.get("recommendations", []),
     }
-
-
-def _is_valid_uuid(value: str) -> bool:
-    try:
-        uuid.UUID(value)
-        return True
-    except ValueError:
-        return False

@@ -1,8 +1,8 @@
 """LangGraph StateGraph for ATS scoring and optimization.
 
 Workflow:
-    extract_keywords -> analyze_skills -> analyze_experience ->
     calculate_deterministic_score -> generate_llm_explanation -> build_report
+    (keyword extraction happens inside the scoring engine)
 
 Score is fully deterministic; LLM only produces the human-readable explanation.
 """
@@ -10,9 +10,11 @@ Score is fully deterministic; LLM only produces the human-readable explanation.
 from __future__ import annotations
 
 import logging
-from typing import Literal
+from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
+
+from pydantic import ValidationError
 
 from backend.core.schemas import ATSReport, ResumeProfile
 from backend.core.state import ATSState
@@ -24,39 +26,37 @@ logger = logging.getLogger(__name__)
 _router = ModelRouter()
 
 
+class _ATSGraphState(ATSState, total=False):
+    """ATSState plus the resume profile (ATSState itself is defined elsewhere)."""
+
+    resume_profile: dict[str, Any]
+
+
+def _load_profile(profile_data: dict | None) -> ResumeProfile:
+    """Build a ResumeProfile from a stored dict, ignoring extra keys such as ``_embedding``."""
+    if not profile_data:
+        return ResumeProfile()
+    known = {k: v for k, v in profile_data.items() if k in ResumeProfile.model_fields}
+    try:
+        return ResumeProfile(**known)
+    except ValidationError as exc:
+        # Drop only the offending top-level fields and keep the rest
+        bad = {str(e["loc"][0]) for e in exc.errors() if e.get("loc")}
+        logger.warning("Resume profile fields invalid, ignoring: %s", sorted(bad))
+        try:
+            return ResumeProfile(**{k: v for k, v in known.items() if k not in bad})
+        except ValidationError:
+            return ResumeProfile()
+
+
 # ── Nodes ──────────────────────────────────────────────────────────────────────
 
 
-async def extract_keywords_node(state: ATSState) -> dict:
-    """Extract relevant keywords from the job description for scoring."""
-    job_desc = state.get("job_description", "")
-    if not job_desc:
-        return {}
-
-    # Keyword extraction is done inside calculate_ats_score,
-    # but we pre-compute here for the LLM explanation step
-    from backend.services.ats_engine import _extract_keywords
-
-    keywords = _extract_keywords(job_desc, top_n=40)
-    return {"deterministic_score": {"_job_keywords": keywords}}
-
-
-async def analyze_skills_node(state: ATSState) -> dict:
-    """Analyze skill coverage between resume and job description."""
-    # Pre-computation step; actual scoring happens in calculate_deterministic_score
-    return {}
-
-
-async def analyze_experience_node(state: ATSState) -> dict:
-    """Analyze experience relevance and seniority alignment."""
-    return {}
-
-
-async def calculate_deterministic_score_node(state: ATSState) -> dict:
+async def calculate_deterministic_score_node(state: _ATSGraphState) -> dict:
     """Run the deterministic ATS scoring engine."""
     resume_text = state.get("resume_text", "")
     job_desc = state.get("job_description", "")
-    profile_data = state.get("resume_profile", {})
+    profile_data = state.get("resume_profile") or {}
 
     if not resume_text or not job_desc:
         return {
@@ -67,7 +67,7 @@ async def calculate_deterministic_score_node(state: ATSState) -> dict:
         }
 
     try:
-        profile = ResumeProfile(**profile_data) if profile_data else ResumeProfile()
+        profile = _load_profile(profile_data)
         report = calculate_ats_score(resume_text, job_desc, profile)
 
         return {
@@ -80,6 +80,7 @@ async def calculate_deterministic_score_node(state: ATSState) -> dict:
                 "education": report.education_score,
                 "missing_keywords": report.missing_keywords,
                 "missing_skills": report.missing_skills,
+                "recommendations": report.recommendations,
             }
         }
     except Exception as exc:
@@ -114,13 +115,18 @@ async def generate_llm_explanation_node(state: ATSState) -> dict:
         return {"llm_explanation": {"text": str(result), "scores": scores}}
     except Exception as exc:
         logger.warning("LLM explanation failed: %s", exc)
-        return {"llm_explanation": {"text": "", "scores": scores, "error": str(exc)}}
+        # Do not echo the exception text: it may contain provider details
+        return {"llm_explanation": {"text": "", "scores": scores, "error": "LLM unavailable"}}
 
 
 async def build_report_node(state: ATSState) -> dict:
     """Assemble the final ATSReport from deterministic scores and LLM explanation."""
     scores = state.get("deterministic_score", {})
     explanation = state.get("llm_explanation", {})
+
+    llm_text = (explanation.get("text") or "").strip()
+    rule_recs = [r for r in scores.get("recommendations", []) if r]
+    recommendations = ([llm_text] if llm_text else []) + rule_recs
 
     report = ATSReport(
         overall_score=scores.get("overall", 0.0),
@@ -131,7 +137,7 @@ async def build_report_node(state: ATSState) -> dict:
         education_score=scores.get("education", 0.0),
         missing_keywords=scores.get("missing_keywords", []),
         missing_skills=scores.get("missing_skills", []),
-        recommendations=[explanation.get("text", "")],
+        recommendations=recommendations,
     )
 
     logger.info(
@@ -141,7 +147,9 @@ async def build_report_node(state: ATSState) -> dict:
         state.get("job_id"),
     )
 
-    return {"report": report.model_dump()}
+    report_dict = report.model_dump()
+    report_dict["llm_explanation_available"] = bool(llm_text)
+    return {"report": report_dict}
 
 
 async def error_node(state: ATSState) -> dict:
@@ -170,22 +178,16 @@ def route_after_score(state: ATSState) -> Literal["generate_llm_explanation", "b
 
 def build_ats_graph() -> StateGraph:
     """Construct the ATS scoring and analysis workflow."""
-    graph = StateGraph(ATSState)
+    graph = StateGraph(_ATSGraphState)
 
     # Nodes
-    graph.add_node("extract_keywords", extract_keywords_node)
-    graph.add_node("analyze_skills", analyze_skills_node)
-    graph.add_node("analyze_experience", analyze_experience_node)
     graph.add_node("calculate_deterministic_score", calculate_deterministic_score_node)
     graph.add_node("generate_llm_explanation", generate_llm_explanation_node)
     graph.add_node("build_report", build_report_node)
     graph.add_node("error_node", error_node)
 
     # Edges
-    graph.add_edge(START, "extract_keywords")
-    graph.add_edge("extract_keywords", "analyze_skills")
-    graph.add_edge("analyze_skills", "analyze_experience")
-    graph.add_edge("analyze_experience", "calculate_deterministic_score")
+    graph.add_edge(START, "calculate_deterministic_score")
     graph.add_conditional_edges(
         "calculate_deterministic_score",
         route_after_score,

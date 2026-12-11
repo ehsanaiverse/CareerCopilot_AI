@@ -361,8 +361,9 @@ async def generate_recommendations_node(state: JobState) -> dict:
         recommendations = [line.strip() for line in str(result).split("\n") if line.strip()]
         return {"recommendations": recommendations}
     except Exception as exc:
-        logger.error("LLM recommendation failed: %s", exc)
-        raise RuntimeError(f"Failed to generate recommendations: {exc}") from exc
+        # Recommendations are optional; never fail the whole job search over them
+        logger.warning("LLM recommendation failed (non-fatal): %s", type(exc).__name__)
+        return {"recommendations": []}
 
 
 async def error_node(state: JobState) -> dict:

@@ -23,6 +23,8 @@
 
 *Stop applying blindly. Start landing interviews.*
 
+**🚀 Live Demo: [careercopilot-ai-1kc3.onrender.com](https://careercopilot-ai-1kc3.onrender.com)** — free-tier hosting, so the first load after idle may take ~50 seconds to wake up. Bring your own API key in Settings to use the AI features.
+
 <br/>
 
 

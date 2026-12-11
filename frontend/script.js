@@ -845,19 +845,29 @@ function planToText(data) {
     return L.join('\n');
 }
 
-function exportPlan() {
-    if (!careerPlan) return;
-    const text = planToText(careerPlan);
-    const blob = new Blob([text], { type: 'text/plain' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'career-plan.txt';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
-    showToast('Plan exported', 'success');
+async function exportPlan() {
+    if (!careerPlan || !careerPlan.plan_id) {
+        showToast('Generate a plan first', 'info');
+        return;
+    }
+    try {
+        // apiFetch adds X-API-Key / X-Model and toasts non-2xx errors; we read the body as a blob.
+        const res = await apiFetch(`${API_BASE}/career/plan/${encodeURIComponent(careerPlan.plan_id)}/pdf`);
+        const blob = await res.blob();
+        const slug = String(careerPlan.target_role || 'plan').toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'plan';
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `career-plan-${slug}.pdf`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        showToast('PDF downloaded', 'success');
+    } catch (err) {
+        notifyError(err, 'Could not export the PDF');
+    }
 }
 
 // ── Interview ───────────────────────────────────────────────────────────────

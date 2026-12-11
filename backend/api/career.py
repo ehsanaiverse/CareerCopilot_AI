@@ -79,6 +79,28 @@ async def get_plans(user: UserProfile = Depends(get_current_user)):
     return {"plans": [p.get("plan") for p in plans]}
 
 
+@router.get("/plan/{plan_id}/pdf")
+async def export_plan_pdf(plan_id: str, user: UserProfile = Depends(get_current_user)):
+    """Download a stored career plan as a PDF."""
+    from fastapi.responses import Response
+
+    from backend.services.plan_pdf import build_plan_pdf
+
+    data = get_generic(_career_plans, parse_uuid(plan_id, "plan_id"))
+    if data is None or data.get("user_id") != user.id:
+        raise HTTPException(status_code=404, detail="Career plan not found")
+    try:
+        pdf = build_plan_pdf(data.get("target_role") or "", data.get("plan"))
+    except Exception as exc:
+        logger.error("Plan PDF failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Could not build the PDF") from exc
+    return Response(
+        content=pdf,
+        media_type="application/pdf",
+        headers={"Content-Disposition": 'attachment; filename="career-plan.pdf"'},
+    )
+
+
 @router.get("/market")
 async def get_market(user: UserProfile = Depends(get_current_user)):
     raise HTTPException(status_code=501, detail="Market data not available in in-memory mode")

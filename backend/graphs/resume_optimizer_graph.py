@@ -2,24 +2,23 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import json
+import logging
+from typing import Any, TypedDict
 
-from langgraph.graph import StateGraph, START, END
-from langgraph.checkpoint.memory import MemorySaver
+from langgraph.graph import StateGraph, END
 
-from backend.services.llm_service import get_llm_service
-from backend.services.embeddings import generate_embedding as get_embedding
-from backend.services.skill_gap_engine import analyze_skill_gaps as compute_skill_gaps
-from backend.services.market_analyzer import analyze_market as analyze_market_demand
-from backend.services.skill_aliases import normalize_skill
+from backend.services.llm_service import ModelRouter, TaskCategory
+
+logger = logging.getLogger(__name__)
 
 
-class ResumeOptimizerState(dict):
+class ResumeOptimizerState(TypedDict, total=False):
     """State for the resume optimization pipeline."""
 
-    user_id: str
-    resume_id: str
-    job_id: str | None
+    user_id: Any
+    resume_id: Any
+    job_id: Any
     resume_text: str
     resume_profile: dict
     job_description: str
@@ -29,118 +28,96 @@ class ResumeOptimizerState(dict):
     optimized: dict
     stripped: list
     error: str | None
+    error_kind: str | None  # "llm" when the model was unavailable
 
 
-def _build_resume_optimizer_graph() -> StateGraph:
-    """Build the LangGraph pipeline for resume optimization."""
+_PROMPT = """You tailor resumes to job descriptions.
+
+Rewrite the candidate's resume so it highlights the experience and skills most
+relevant to the target role. STRICT RULES:
+- Do NOT invent experience, employers, dates, degrees, skills or achievements.
+  Use only facts present in the resume below.
+- You may reorder, rephrase and emphasise existing content and mirror the job's wording
+  where the candidate genuinely has that skill.
+- Return ONLY a JSON object, no prose, with these keys:
+  "contact": {{"name","email","phone","linkedin","github","website"}} (empty string if unknown),
+  "headline": string,
+  "summary": string,
+  "skills": [string],
+  "experience": [{{"title","company","location","start_date","end_date","is_current","bullets":[string]}}],
+  "projects": [{{"name","description","bullets":[string],"technologies":[string]}}] (only if in the resume),
+  "education": [{{"degree","field","institution","gpa","start_date","end_date"}}],
+  "certifications": [{{"name","issuer","date_obtained"}}],
+  "target_role": string,
+  "target_company": string,
+  "keywords": [string] (job keywords that the candidate genuinely matches)
+
+RESUME:
+{resume}
+
+JOB TITLE: {title}
+COMPANY: {company}
+JOB DESCRIPTION:
+{jd}
+"""
+
+_LIST_KEYS = ("skills", "experience", "projects", "education", "certifications", "keywords")
+
+
+def _normalise(data: dict, title: str, company: str) -> dict:
+    out = dict(data)
+    for key in _LIST_KEYS:
+        if not isinstance(out.get(key), list):
+            out[key] = []
+    if not isinstance(out.get("contact"), dict):
+        out["contact"] = {}
+    for key in ("headline", "summary"):
+        if not isinstance(out.get(key), str):
+            out[key] = ""
+    out["target_role"] = str(out.get("target_role") or title or "")
+    out["target_company"] = str(out.get("target_company") or company or "")
+    return out
+
+
+def _build_resume_optimizer_graph():
+    """Build and compile the LangGraph pipeline for resume optimization."""
 
     graph = StateGraph(ResumeOptimizerState)
 
-    # ── Node: Parse and validate input ──────────────────────────────────────
-    async def parse_input(state: ResumeOptimizerState) -> ResumeOptimizerState:
+    async def generate_optimized(state: ResumeOptimizerState) -> dict:
+        prompt = _PROMPT.format(
+            resume=(state.get("resume_text") or "")[:12000],
+            title=state.get("job_title") or "N/A",
+            company=state.get("company_name") or "N/A",
+            jd=(state.get("job_description") or "N/A")[:6000],
+        )
         try:
-            embedding = await get_embedding(state["resume_text"])
-            state["resume_embedding"] = embedding
-        except Exception as e:
-            state["error"] = f"Failed to embed resume: {e}"
-            return state
-        return state
-
-    # ── Node: Compute skill gaps ────────────────────────────────────────────
-    async def compute_gaps(state: ResumeOptimizerState) -> ResumeOptimizerState:
-        if state.get("error"):
-            return state
-        try:
-            gaps = await compute_skill_gaps(
-                state["resume_profile"],
-                {"description": state["job_description"], "title": state["job_title"]},
+            result = await ModelRouter().complete(
+                messages=[{"role": "user", "content": prompt}],
+                category=TaskCategory.RESUME_REWRITE,
             )
-            state["skill_gaps"] = gaps
-        except Exception as e:
-            state["error"] = f"Failed to compute skill gaps: {e}"
-        return state
+        except Exception as exc:
+            logger.error("Resume optimisation LLM call failed: %s", type(exc).__name__)
+            return {"error": "LLM unavailable", "error_kind": "llm"}
 
-    # ── Node: Analyze market demand ─────────────────────────────────────────
-    async def analyze_demand(state: ResumeOptimizerState) -> ResumeOptimizerState:
-        if state.get("error"):
-            return state
+        text = result if isinstance(result, str) else str(result)
         try:
-            demand = await analyze_market_demand(
-                state["job_title"] or state["company_name"] or "Role",
-                state["job_description"],
-            )
-            state["market_demand"] = demand
-        except Exception as e:
-            state["error"] = f"Failed to analyze market demand: {e}"
-        return state
+            data = json.loads(ModelRouter._extract_json(text))
+        except (json.JSONDecodeError, TypeError):
+            return {"error": "The model returned an unreadable response", "error_kind": "llm"}
+        if not isinstance(data, dict):
+            return {"error": "The model returned an unreadable response", "error_kind": "llm"}
 
-    # ── Node: Generate optimized resume via LLM ─────────────────────────────
-    async def generate_optimized(state: ResumeOptimizerState) -> ResumeOptimizerState:
-        if state.get("error"):
-            return state
-        try:
-            prompt = f"""
-            Tailor the following resume to the job description below.
-            Make the resume highlight the most relevant skills and experiences
-            for this role. Do not invent experience or education.
-            Return a JSON with these keys: summary, skills, experience (as array of 
-            {title, company, bullets}), education, keywords (matched skills).
-            Resume:
-            {state['resume_text']}
+        return {
+            "optimized": _normalise(data, state.get("job_title", ""), state.get("company_name", "")),
+            "stripped": [],
+        }
 
-            Job Description:
-            {state['job_description']}
-
-            Job Title: {state['job_title']}
-            Company: {state['company_name']}
-            """
-            response = await get_llm_service().invoke(prompt)
-            # Parse the LLM response into structured data
-            import json
-            try:
-                optimized_data = json.loads(response.content)
-            except (json.JSONDecodeError, AttributeError):
-                optimized_data = {
-                    "summary": response.content or "",
-                    "skills": [],
-                    "experience": [],
-                    "education": [],
-                    "keywords": [],
-                }
-            state["optimized"] = optimized_data
-            # Extract matched keywords from job description vs resume
-            state["stripped"] = []  # guardrails applied
-        except Exception as e:
-            state["error"] = f"Failed to generate optimized resume: {e}"
-        return state
-
-    # ── Node: Finalize and exit ───────────────────────────────────────────────
-    async def finalize(state: ResumeOptimizerState) -> ResumeOptimizerState:
-        # Ensure we have optimized data even if something went wrong
-        if not state.get("optimized") and not state.get("error"):
-            state["optimized"] = {
-                "summary": "",
-                "skills": [],
-                "experience": [],
-                "education": [],
-                "keywords": [],
-            }
-        return state
-
-    graph.add_node("parse_input", parse_input)
-    graph.add_node("compute_gaps", compute_gaps)
-    graph.add_node("analyze_demand", analyze_demand)
     graph.add_node("generate_optimized", generate_optimized)
-    graph.add_node("finalize", finalize)
+    graph.set_entry_point("generate_optimized")
+    graph.add_edge("generate_optimized", END)
 
-    graph.set_entry_point("parse_input")
-    graph.add_edge("parse_input", "compute_gaps")
-    graph.add_edge("compute_gaps", "analyze_demand")
-    graph.add_edge("analyze_demand", "generate_optimized")
-    graph.add_edge("generate_optimized", "finalize")
-    graph.add_edge("finalize", END)
-
-    return graph
+    return graph.compile()
 
 
 resume_optimizer_pipeline = _build_resume_optimizer_graph()

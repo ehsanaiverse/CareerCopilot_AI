@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
-import time
+import hmac
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
 
 from backend.core.config import get_settings
-from backend.core.schemas import UserProfile
-from backend.security.auth import get_current_user
 from backend.observability.metrics import metrics
 
 router = APIRouter()
 settings = get_settings()
+
+
+async def require_admin(x_admin_token: str | None = Header(default=None)) -> None:
+    """Gate admin endpoints behind the X-Admin-Token header (CC_ADMIN_TOKEN)."""
+    expected = get_settings().admin_token
+    if not expected:
+        raise HTTPException(status_code=403, detail="Admin disabled")
+    if not x_admin_token or not hmac.compare_digest(
+        x_admin_token.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(status_code=403, detail="Forbidden")
 
 
 # ── Health ───────────────────────────────────────────────────────────────────
@@ -34,10 +43,8 @@ async def health_check():
 
 
 @router.get("/admin/stats")
-async def system_stats(
-    user: UserProfile = Depends(get_current_user),
-):
-    """Return aggregate observability metrics.  In production, gate behind an admin role."""
+async def system_stats(_: None = Depends(require_admin)):
+    """Return aggregate observability metrics (admin token required)."""
     return {
         "uptime_seconds": metrics.uptime(),
         "total_requests": metrics.counter("total_requests"),
@@ -57,7 +64,7 @@ async def system_stats(
 @router.post("/admin/refresh-jobs")
 async def refresh_jobs(
     background_tasks: BackgroundTasks,
-    user: UserProfile = Depends(get_current_user),
+    _: None = Depends(require_admin),
 ):
     """Kick off a background job-refresh cycle."""
     background_tasks.add_task(_refresh_jobs)

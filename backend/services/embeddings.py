@@ -182,6 +182,30 @@ class EmbeddingService:
         return results
 
 
+def tfidf_similarities(query: str, documents: Sequence[str]) -> list[float]:
+    """Cosine similarity of ``query`` against each document using ONE TF-IDF fit
+    over [query] + documents. Stateless (does not touch the global service)."""
+    docs = list(documents)
+    if not docs:
+        return []
+    vec = TFIDFVectorizer(max_features=20000)
+    mat = vec.fit_transform([query or ""] + docs)
+    q = mat[0]
+    # rows are L2-normalised (or zero), so the dot product is the cosine
+    return [float(max(0.0, np.dot(q, row))) for row in mat[1:]]
+
+
+def minmax_scale(values: Sequence[float]) -> list[float]:
+    """Rescale to 0-1 across the set; unchanged when all values are equal."""
+    vals = list(values)
+    if not vals:
+        return []
+    lo, hi = min(vals), max(vals)
+    if hi - lo < 1e-12:
+        return vals
+    return [(v - lo) / (hi - lo) for v in vals]
+
+
 # ── Module-level singleton ────────────────────────────────────────────────────
 
 _service: EmbeddingService | None = None

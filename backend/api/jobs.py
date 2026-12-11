@@ -9,7 +9,7 @@ from typing import Annotated
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel
 
-from backend.core.errors import LLMUnavailableError
+from backend.core.errors import LLMUnavailableError, llm_error_detail
 from backend.core.ids import parse_uuid
 from backend.core.schemas import UserProfile
 from backend.core.store import (
@@ -104,9 +104,9 @@ async def search_jobs(
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Job pipeline failed: %s", exc)
+        logger.error("Job pipeline failed: %s", type(exc).__name__)
         if isinstance(exc, LLMUnavailableError) or "LLM" in str(exc):
-            raise HTTPException(status_code=502, detail="The AI model service is unavailable. Please try again later.") from exc
+            raise HTTPException(status_code=502, detail=llm_error_detail(exc)) from exc
         raise HTTPException(status_code=500, detail="Job search failed. Please try again later.") from exc
 
     matched = result.get("matched_jobs", [])
@@ -218,7 +218,7 @@ async def analyze_job(
     try:
         result = await ats_pipeline.ainvoke(state)
     except LLMUnavailableError as exc:
-        raise HTTPException(status_code=502, detail="The AI model service is unavailable. Please try again later.") from exc
+        raise HTTPException(status_code=502, detail=llm_error_detail(exc)) from exc
     report = result.get("report", {}) or {}
     report.setdefault("llm_explanation_available", False)
 

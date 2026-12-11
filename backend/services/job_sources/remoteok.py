@@ -7,11 +7,12 @@ Covers remote tech/design/marketing jobs worldwide.
 from __future__ import annotations
 
 import logging
+import re
 
 import httpx
 
 from backend.core.schemas import Job
-from backend.services.job_normalizer import normalize_generic_job
+from backend.services.job_normalizer import clean_description, role_tokens
 from backend.services.job_sources.base import AbstractJobSource, SourceConfig
 
 logger = logging.getLogger(__name__)
@@ -50,17 +51,21 @@ class RemoteOKSource(AbstractJobSource):
         # First item is metadata, skip it
         jobs_raw = [item for item in data if isinstance(item, dict) and "position" in item]
 
-        # Client-side filtering by query keywords
-        if query:
-            query_lower = query.lower()
-            query_tokens = [t for t in query_lower.split() if len(t) > 1]
-            jobs_raw = [
-                j for j in jobs_raw
-                if any(
-                    token in (j.get("position", "") + " " + j.get("description", "")).lower()
-                    for token in query_tokens
-                )
-            ]
+        # Client-side filtering: query tokens must match position or tags
+        # (not the description, where "remote"/"python" appear incidentally).
+        tokens = role_tokens(query) if query else []
+        if tokens:
+            def _hit(j: dict) -> bool:
+                tags = j.get("tags") or []
+                tag_text = " ".join(t for t in tags if isinstance(t, str)) if isinstance(tags, list) else ""
+                hay = f"{j.get('position', '')} {tag_text}".lower()
+                words = set(re.findall(r"[a-z0-9+#.\-]+", hay))
+                return any(t in words or t.rstrip("s") in words or t + "s" in words for t in tokens)
+
+            jobs_raw = [j for j in jobs_raw if _hit(j)]
+        else:
+            # Only generic words (e.g. "remote jobs"): most recent jobs
+            jobs_raw = sorted(jobs_raw, key=lambda j: str(j.get("date", "")), reverse=True)
 
         jobs: list[Job] = []
         for raw in jobs_raw[:limit]:
@@ -90,7 +95,7 @@ class RemoteOKSource(AbstractJobSource):
         # Parse salary from description if available
         salary_min = None
         salary_max = None
-        desc = raw.get("description", "")
+        desc = clean_description(raw.get("description", ""))
 
         posted = None
         if raw.get("date"):

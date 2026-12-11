@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 4096
     embedding_dimensions: int = 1536
 
+    # ── Admin ────────────────────────────────────────────────────────────────
+    admin_token: str = ""  # CC_ADMIN_TOKEN; empty disables /admin endpoints
+
     # ── JWT / Auth ───────────────────────────────────────────────────────────
     jwt_secret: str = "change-me-in-production"
     jwt_algorithm: str = "HS256"

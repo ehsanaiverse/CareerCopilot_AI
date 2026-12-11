@@ -311,7 +311,7 @@
                             <p>See how your resume scores against ATS</p>
                             <span class="cf-action-link">Start now <i class="fas fa-arrow-right"></i></span>
                         </button>
-                        <button class="cf-action-card glass-card" id="action-chat" onclick="navigateTo('chat')">
+                        <button class="cf-action-card glass-card" id="action-chat" onclick="openChat()">
                             <div class="cf-action-card-icon"><i class="fas fa-comments"></i></div>
                             <h4>AI Coach</h4>
                             <p>Chat with your personal career assistant</p>
@@ -1000,6 +1000,20 @@
                 <button class="ats-modal-close" onclick="closeAtsModal()"><i class="fas fa-times"></i></button>
             </div>
             <div class="ats-modal-body" id="ats-modal-body"></div>
+        </div>
+    </div>
+
+    <!-- Tailor Resume Modal -->
+    <div class="ats-modal" id="tailor-modal">
+        <div class="ats-modal-card tailor-modal-card">
+            <div class="ats-modal-head">
+                <div><h3><i class="fas fa-wand-magic-sparkles" style="color:var(--accent-primary)"></i> Tailored Resume</h3></div>
+                <div class="tailor-modal-actions">
+                    <button class="btn btn-primary btn-sm" id="tailor-download-btn" style="display:none" onclick="downloadTailoredResume()"><i class="fas fa-download"></i> Download DOCX</button>
+                    <button class="ats-modal-close" onclick="closeTailorModal()" aria-label="Close"><i class="fas fa-times"></i></button>
+                </div>
+            </div>
+            <div class="ats-modal-body" id="tailor-modal-body"></div>
         </div>
     </div>
 
